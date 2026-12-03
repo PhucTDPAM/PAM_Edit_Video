@@ -537,6 +537,7 @@ fn opens(codec: VideoCodec, encoder_name: &'static str) -> bool {
         tags,
         None,
         true,
+        None,
     );
     if let Err(error) = &result {
         log::info!("{encoder_name} does not open here: {error}");
@@ -631,10 +632,17 @@ fn open_video(
     ),
     hdr: Option<Signal>,
     global_header: bool,
+    hw: Option<&crate::hardware::HwFrames>,
 ) -> Result<(encoder::video::Encoder, Pixel)> {
     let pq = hdr == Some(Signal::Pq);
     let family = Family::of(encoder_name);
-    let pixel_format = family.pixel_format(options.ten_bit);
+    // PAM_Edit Video: an encoder fed the GPU's own surfaces takes them as
+    // D3D11 pictures, NV12 inside.
+    let pixel_format = if hw.is_some() {
+        Pixel::D3D11
+    } else {
+        family.pixel_format(options.ten_bit)
+    };
     let cbr = options.rate_mode == RateMode::Cbr && options.bitrate_kbps > 0;
     let mut video = ffmpeg::codec::Context::new_with_codec(codec)
         .encoder()
@@ -660,6 +668,9 @@ fn open_video(
         (*context).color_trc = transfer.into();
         if options.threads > 0 {
             (*context).thread_count = i32::from(options.threads);
+        }
+        if let Some(hw) = hw {
+            (*context).hw_frames_ctx = ffmpeg::sys::av_buffer_ref(hw.0);
         }
     }
     if global_header {
@@ -774,14 +785,14 @@ fn open_video(
         // in VBR - NVENC's CQ, Quick Sync's ICQ and AMF's QP all run on
         // the same 0-51 scale as x264's CRF - and the target in CBR.
         _ if family == Family::Nvenc && cbr => ffmpeg::dict! {
-            "preset" => "p5",
+            "preset" => nvenc_preset(&options.preset),
             "rc" => "cbr",
             "b" => bitrate.as_str(),
             "maxrate" => bitrate.as_str(),
             "bufsize" => bufsize.as_str(),
         },
         _ if family == Family::Nvenc => ffmpeg::dict! {
-            "preset" => "p5",
+            "preset" => nvenc_preset(&options.preset),
             "rc" => "vbr",
             "cq" => &options.crf.min(51).to_string(),
             // No ceiling but the quality's.
@@ -856,9 +867,88 @@ fn open_video(
     Ok((encoder, pixel_format))
 }
 
+/// PAM_Edit Video: NVENC's preset for an x264 speed name. The export asks
+/// for "veryfast", which is NVENC's fastest, p1: the GPU's encoder then
+/// keeps up with anything the compositor can draw.
+fn nvenc_preset(x264: &str) -> &'static str {
+    match x264 {
+        "ultrafast" | "superfast" | "veryfast" => "p1",
+        "faster" => "p2",
+        "fast" => "p3",
+        "medium" => "p4",
+        "slow" => "p5",
+        "slower" => "p6",
+        _ => "p7",
+    }
+}
+
 /// A four-character code as the muxer stores it.
 const fn fourcc(tag: [u8; 4]) -> u32 {
     u32::from_le_bytes(tag)
+}
+
+/// The RGBA-to-YUV converter an export runs every frame through, sliced
+/// over several threads: one thread converting a 1080p frame is what a
+/// hardware encoder waits on otherwise. Only `sws_scale_frame` threads,
+/// so the context is built with its thread count set before it starts.
+struct Scaler(*mut ffmpeg::sys::SwsContext);
+
+// SAFETY: the context is owned by the one encoder that holds it and only
+// ever used from the thread that holds the encoder.
+unsafe impl Send for Scaler {}
+
+impl Scaler {
+    fn new(source: Pixel, target: Pixel, width: u32, height: u32) -> Option<Self> {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(1) as i64;
+        // SAFETY: the context is allocated here and every option named is
+        // one libswscale defines; a failed init frees it before returning.
+        unsafe {
+            let context = ffmpeg::sys::sws_alloc_context();
+            if context.is_null() {
+                return None;
+            }
+            let object = context.cast::<std::ffi::c_void>();
+            let set = |name: &std::ffi::CStr, value: i64| {
+                ffmpeg::sys::av_opt_set_int(object, name.as_ptr(), value, 0);
+            };
+            set(c"srcw", i64::from(width));
+            set(c"srch", i64::from(height));
+            set(c"src_format", i64::from(ffmpeg::sys::AVPixelFormat::from(source).0));
+            set(c"dstw", i64::from(width));
+            set(c"dsth", i64::from(height));
+            set(c"dst_format", i64::from(ffmpeg::sys::AVPixelFormat::from(target).0));
+            set(c"sws_flags", i64::from(scaling::Flags::BILINEAR.bits()));
+            set(c"threads", threads);
+            if ffmpeg::sys::sws_init_context(context, std::ptr::null_mut(), std::ptr::null_mut()) < 0
+            {
+                ffmpeg::sys::sws_freeContext(context);
+                return None;
+            }
+            Some(Self(context))
+        }
+    }
+
+    fn run(&mut self, source: &Video, target: &mut Video) -> std::result::Result<(), ffmpeg::Error> {
+        // SAFETY: both frames are live; the target has buffers of the
+        // context's size and format, and the source matches its input.
+        let code = unsafe {
+            ffmpeg::sys::sws_scale_frame(self.0, target.as_mut_ptr(), source.as_ptr())
+        };
+        if code < 0 {
+            Err(ffmpeg::Error::from(code))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for Scaler {
+    fn drop(&mut self) {
+        // SAFETY: the context was allocated by `new` and is freed once.
+        unsafe { ffmpeg::sys::sws_freeContext(self.0) }
+    }
 }
 
 /// Encodes through libavcodec into a container libavformat writes.
@@ -866,7 +956,12 @@ pub struct Encoder {
     path: PathBuf,
     output: format::context::Output,
     encoder: encoder::video::Encoder,
-    scaler: scaling::Context,
+    scaler: Scaler,
+    /// The pixel format the scaler writes and the encoder takes.
+    pixel_format: Pixel,
+    /// PAM_Edit Video: the encoder takes D3D11 surfaces from this pool;
+    /// see [`Encoder::create_native`].
+    hw_frames: Option<crate::hardware::HwFrames>,
     /// The encoder's time base, and the stream's after the header was
     /// written - the muxer is free to pick its own.
     encoder_time_base: ffmpeg::Rational,
@@ -1070,7 +1165,49 @@ impl Encoder {
             ffmpeg::color::Space,
         ),
     ) -> Result<Self> {
-        Self::open(path, width, height, frame_rate, options, tags, None)
+        Self::open(path, width, height, frame_rate, options, tags, None, false)
+    }
+
+    /// PAM_Edit Video: [`Encoder::create`], with NVENC taking its pictures
+    /// in the GPU's memory where it is the encoder: a decoder's surface
+    /// ([`Encoder::write_native`]) goes in as it is, and a drawn frame is
+    /// copied up once, as NV12. Anything else opens as `create` does.
+    pub fn create_native(
+        path: impl AsRef<Path>,
+        width: u32,
+        height: u32,
+        frame_rate: FrameRate,
+        options: &EncodeOptions,
+    ) -> Result<Self> {
+        use ffmpeg::color::{Primaries, Space, TransferCharacteristic};
+        Self::open(
+            path,
+            width,
+            height,
+            frame_rate,
+            options,
+            (
+                Primaries::BT709,
+                TransferCharacteristic::BT709,
+                Space::BT709,
+            ),
+            None,
+            true,
+        )
+    }
+
+    /// PAM_Edit Video: whether [`Encoder::create_native`] would take the
+    /// decoders' surfaces for `codec`: an NVIDIA card both decodes and
+    /// encodes, and its encoder is the one an export with `prefer_gpu`
+    /// would open.
+    pub fn takes_native(codec: VideoCodec, prefer_gpu: bool) -> bool {
+        if !cfg!(target_os = "windows") || !crate::hardware::on_nvidia_card() {
+            return false;
+        }
+        codec
+            .linked_preferring(true, false, prefer_gpu)
+            .find(|name| opens_here(codec, name))
+            .is_some_and(|name| Family::of(name) == Family::Nvenc)
     }
 
     /// Opens `path` for an HDR file: BT.2020, ten bits, HLG or PQ as
@@ -1120,6 +1257,7 @@ impl Encoder {
             &options,
             (Primaries::BT2020, transfer, Space::BT2020NCL),
             Some(signal),
+            false,
         )
     }
 
@@ -1138,6 +1276,7 @@ impl Encoder {
             ffmpeg::color::Space,
         ),
         hdr: Option<Signal>,
+        native: bool,
     ) -> Result<Self> {
         ffi::init();
         let pq = hdr == Some(Signal::Pq);
@@ -1174,7 +1313,37 @@ impl Encoder {
         }
         let mut failure = None;
         let mut opened = None;
+        let mut hw_frames = None;
         for (name, codec) in candidates {
+            // PAM_Edit Video: NVENC on the decoders' own D3D11 device, where
+            // that was asked for and works; as before where it does not.
+            if native && hdr.is_none() && !options.ten_bit && Family::of(name) == Family::Nvenc {
+                if let Some(frames) = crate::hardware::d3d11_frames(width, height) {
+                    match open_video(
+                        name,
+                        codec,
+                        path,
+                        (width, height),
+                        rate,
+                        options,
+                        tags,
+                        hdr,
+                        global_header,
+                        Some(&frames),
+                    ) {
+                        Ok((encoder, _)) => {
+                            log::info!("{name} takes its pictures on the GPU");
+                            remember(name, true);
+                            hw_frames = Some(frames);
+                            opened = Some((name, codec, encoder, Pixel::NV12));
+                            break;
+                        }
+                        Err(error) => {
+                            log::warn!("{name} would not take GPU pictures: {error}");
+                        }
+                    }
+                }
+            }
             match open_video(
                 name,
                 codec,
@@ -1185,6 +1354,7 @@ impl Encoder {
                 tags,
                 hdr,
                 global_header,
+                None,
             ) {
                 Ok((encoder, pixel_format)) => {
                     // Opening proves the chip, for the export sheet's label.
@@ -1254,16 +1424,13 @@ impl Encoder {
             .unwrap_or(time_base);
 
         let deep = hdr.is_some();
-        let mut scaler = scaling::Context::get(
+        let scaler = Scaler::new(
             if deep { Pixel::RGBA64LE } else { Pixel::RGBA },
-            width,
-            height,
             pixel_format,
             width,
             height,
-            scaling::Flags::BILINEAR,
         )
-        .map_err(|error| ffi::fail("scaler", path, error))?;
+        .ok_or_else(|| ffi::fail("scaler", path, ffmpeg::Error::InvalidData))?;
         // BT.709 coefficients from full-range RGB to YUV in the range the
         // file is tagged with, rather than swscale's BT.601 default: the
         // file says 709, so the numbers in it are 709, and it says which
@@ -1277,7 +1444,7 @@ impl Encoder {
                 ffmpeg::sys::SWS_CS_ITU709
             });
             ffmpeg::sys::sws_setColorspaceDetails(
-                scaler.as_mut_ptr(),
+                scaler.0,
                 coefficients,
                 1,
                 coefficients,
@@ -1293,6 +1460,8 @@ impl Encoder {
             output,
             encoder,
             scaler,
+            pixel_format,
+            hw_frames,
             encoder_time_base: time_base,
             stream_time_base,
             width,
@@ -1309,6 +1478,69 @@ impl Encoder {
     /// Which FFmpeg encoder is doing the work, e.g. "hevc_videotoolbox".
     pub fn encoder_name(&self) -> &'static str {
         self.encoder_name
+    }
+
+    /// PAM_Edit Video: the file is finished without moving its index to the
+    /// front, which is a second pass over the whole file: for a file that is
+    /// only a step on the way, muxed with its sound into another.
+    pub fn skip_faststart(&mut self) {
+        // SAFETY: the muxer's private options are live until the trailer,
+        // which is where `movflags` is read for the move; a container
+        // without the option ignores the call.
+        unsafe {
+            let context = self.output.as_mut_ptr();
+            if !(*context).priv_data.is_null() {
+                ffmpeg::sys::av_opt_set(
+                    (*context).priv_data,
+                    c"movflags".as_ptr(),
+                    c"-faststart".as_ptr(),
+                    0,
+                );
+            }
+        }
+    }
+
+    /// PAM_Edit Video: whether the encoder takes the decoders' surfaces as
+    /// they are; see [`Encoder::create_native`].
+    pub fn on_gpu(&self) -> bool {
+        self.hw_frames.is_some()
+    }
+
+    /// PAM_Edit Video: hands the encoder a decoder's surface as the next
+    /// frame. On the GPU it goes in as it is; anywhere else it is copied
+    /// back and written as [`FrameSink::write_frame`] writes a frame.
+    pub fn write_native(&mut self, picture: &crate::decode::NativePicture) -> Result<()> {
+        if self.hw_frames.is_none() || self.deep {
+            let frame = picture.to_frame()?;
+            return self.write_frame(&frame);
+        }
+        if picture.width() != self.width || picture.height() != self.height {
+            return Err(Error::FrameSizeMismatch {
+                want_width: self.width,
+                want_height: self.height,
+                got_width: picture.width(),
+                got_height: picture.height(),
+            });
+        }
+        let frames = self.hw_frames.as_ref().expect("checked above");
+        let mut frame = crate::hardware::copy_surface(frames, &picture.frame)
+            .map_err(|error| ffi::fail("GPU picture", &self.path, error))?;
+        // SAFETY: the encoder's own surface, just filled; only its plain
+        // fields are set.
+        unsafe {
+            let raw = frame.as_mut_ptr();
+            (*raw).color_range = self.color_range.into();
+            (*raw).color_primaries = ffmpeg::sys::AVColorPrimaries::BT709;
+            (*raw).color_trc = ffmpeg::sys::AVColorTransferCharacteristic::BT709;
+            (*raw).colorspace = ffmpeg::sys::AVColorSpace::BT709;
+            // The source's keyframes are not the file's.
+            (*raw).pict_type = ffmpeg::sys::AVPictureType::NONE;
+            (*raw).flags &= !ffmpeg::sys::AV_FRAME_FLAG_KEY;
+        }
+        frame.set_pts(Some(self.written as i64));
+        self.send(Some(&frame))?;
+        self.written += 1;
+        self.drain()
     }
 
     /// How many frames have been accepted so far.
@@ -1531,7 +1763,7 @@ impl FrameSink for Encoder {
         if let Some(light) = &mut self.light {
             light.measure(frame.pixels());
         }
-        let mut converted = Video::empty();
+        let mut converted = Video::new(self.pixel_format, self.width, self.height);
         self.scaler
             .run(&rgba, &mut converted)
             .map_err(|error| ffi::fail("convert", &self.path, error))?;
@@ -1544,6 +1776,34 @@ impl FrameSink for Encoder {
             (*converted.as_mut_ptr()).color_range = self.color_range.into();
         }
 
+        // PAM_Edit Video: an encoder on the GPU's surfaces gets the picture
+        // copied up into one.
+        let converted = match &self.hw_frames {
+            Some(frames) => {
+                let mut surface = Video::empty();
+                // SAFETY: a live frames context and two live frames; the
+                // surface is allocated from the pool, then filled.
+                unsafe {
+                    let code =
+                        ffmpeg::sys::av_hwframe_get_buffer(frames.0, surface.as_mut_ptr(), 0);
+                    if code < 0 {
+                        return Err(ffi::fail("GPU picture", &self.path, ffmpeg::Error::from(code)));
+                    }
+                    let code = ffmpeg::sys::av_hwframe_transfer_data(
+                        surface.as_mut_ptr(),
+                        converted.as_ptr(),
+                        0,
+                    );
+                    if code < 0 {
+                        return Err(ffi::fail("upload", &self.path, ffmpeg::Error::from(code)));
+                    }
+                    (*surface.as_mut_ptr()).color_range = self.color_range.into();
+                }
+                surface.set_pts(Some(self.written as i64));
+                surface
+            }
+            None => converted,
+        };
         self.send(Some(&converted))?;
         self.written += 1;
         self.drain()
@@ -2163,6 +2423,7 @@ mod tests {
             tags,
             None,
             true,
+            None,
         )
         .expect("opens");
         assert_eq!(format, Pixel::NV12);
@@ -2213,6 +2474,36 @@ mod tests {
     /// Every codec the linked FFmpeg has, at eight and ten bits, makes a
     /// file that says what it is: the codec, BT.709 all the way through,
     /// the bit depth asked for, and `hvc1` on HEVC.
+    #[test]
+    fn the_gpu_encoder_takes_a_fast_export_where_there_is_one() {
+        assert_eq!(nvenc_preset("veryfast"), "p1");
+        assert_eq!(nvenc_preset("medium"), "p4");
+        assert_eq!(nvenc_preset("placebo"), "p7");
+        let path = std::env::temp_dir().join(format!("pamedit-nvenc-{}.mp4", std::process::id()));
+        let options = EncodeOptions {
+            codec: VideoCodec::H264,
+            preset: "veryfast".to_owned(),
+            prefer_gpu: true,
+            ..EncodeOptions::default()
+        };
+        let mut encoder =
+            Encoder::create(&path, 1280, 720, FrameRate::THIRTY, &options).expect("opens");
+        let name = encoder.encoder_name();
+        let mut frame = Frame::black(1280, 720);
+        frame.fill([20, 120, 220, 255]);
+        for _ in 0..30 {
+            encoder.write_frame(&frame).expect("writes");
+        }
+        encoder.finish().expect("finishes");
+        let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
+        let _ = std::fs::remove_file(&path);
+        eprintln!("prefer_gpu took {name}, {size} bytes");
+        assert!(size > 0);
+        if opens_here(VideoCodec::H264, "h264_nvenc") {
+            assert_eq!(name, "h264_nvenc", "an NVIDIA card encodes");
+        }
+    }
+
     #[test]
     fn every_available_codec_writes_a_tagged_file() {
         for codec in VideoCodec::ALL {

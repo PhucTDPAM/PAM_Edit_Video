@@ -28,7 +28,13 @@ $sherpaLibs = "$deps\sherpa-libs"
 $sherpaDlls = "$deps\sherpa-dlls"
 New-Item -ItemType Directory -Force $sherpaLibs, $sherpaDlls | Out-Null
 Copy-Item "$sherpa\lib\sherpa-onnx-*.lib" $sherpaLibs -Force
-Copy-Item "$sherpa\lib\sherpa-onnx-*.dll" $sherpaDlls -Force
+# Only what is missing or changed: a running dev build holds these open.
+Get-ChildItem "$sherpa\lib\sherpa-onnx-*.dll" | ForEach-Object {
+    $there = Join-Path $sherpaDlls $_.Name
+    if (-not (Test-Path $there) -or (Get-Item $there).Length -ne $_.Length -or (Get-Item $there).LastWriteTime -lt $_.LastWriteTime) {
+        Copy-Item $_.FullName $sherpaDlls -Force
+    }
+}
 
 $env:FFMPEG_DIR = $ffmpeg
 $env:LIBCLANG_PATH = "$deps\llvm\bin"

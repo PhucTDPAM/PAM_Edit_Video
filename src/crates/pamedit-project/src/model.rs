@@ -1813,6 +1813,14 @@ pub struct Timeline {
     /// [`Timeline::clip_mut`]). Reading through the `Arc` is transparent.
     #[serde(deserialize_with = "wire::list")]
     pub clips: Vec<Arc<Clip>>,
+    /// PAM_Edit Video: the media this timeline's bin shows, by id - a
+    /// timeline's own bin, so a new timeline starts with an empty one and
+    /// removing a file from it never touches another timeline. `None` is a
+    /// timeline from before bins were per timeline: it shows every file in
+    /// the project, until a second timeline is added and freezes it to what
+    /// it held then. A file a clip on this timeline uses is always shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin: Option<Vec<String>>,
     /// Fields this build does not know, kept so they round-trip.
     #[serde(flatten, default, skip_serializing_if = "Map::is_empty")]
     pub extra: Map<String, Value>,
@@ -1826,7 +1834,21 @@ impl Default for Timeline {
             video: VideoSettings::default(),
             tracks: Vec::new(),
             clips: Vec::new(),
+            bin: None,
             extra: Map::new(),
+        }
+    }
+}
+
+impl Timeline {
+    /// PAM_Edit Video: whether this timeline's bin shows the media `id`.
+    pub fn bin_shows(&self, id: &str) -> bool {
+        match &self.bin {
+            None => true,
+            Some(ids) => {
+                ids.iter().any(|held| held == id)
+                    || self.clips.iter().any(|clip| clip.media_id == id)
+            }
         }
     }
 }
@@ -2042,6 +2064,7 @@ impl Project {
                     })
                     .collect(),
                 clips: Vec::new(),
+                bin: None,
                 extra: Map::new(),
             })],
             active_timeline_id: "TL1".to_owned(),
@@ -2067,6 +2090,13 @@ impl Project {
             .position(|timeline| timeline.id == self.active_timeline_id)
             .unwrap_or(0);
         Arc::make_mut(&mut self.timelines[index])
+    }
+
+    /// PAM_Edit Video: the files the active timeline's bin shows, in import
+    /// order.
+    pub fn bin_media(&self) -> impl Iterator<Item = &MediaItem> {
+        let active = self.active();
+        self.media.iter().filter(move |item| active.bin_shows(&item.id))
     }
 
     /// The bin entry with this id, or None if it was removed.

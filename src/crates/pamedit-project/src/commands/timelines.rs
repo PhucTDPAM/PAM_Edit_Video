@@ -36,12 +36,22 @@ pub(super) fn apply(
             // likeliest second timeline is another cut of the same picture,
             // and the one that is not is a sheet away from being told so.
             let video = project.active().video;
+            // PAM_Edit Video: every bin is its own. A timeline still showing
+            // the whole project keeps what it shows now, so what is imported
+            // for the new one never lands in it; the new one starts empty.
+            let everything: Vec<String> = project.media.iter().map(|item| item.id.clone()).collect();
+            for timeline in project.timelines.iter_mut() {
+                if timeline.bin.is_none() {
+                    Arc::make_mut(timeline).bin = Some(everything.clone());
+                }
+            }
             project.timelines.push(Arc::new(Timeline {
                 id: id.clone(),
                 name,
                 video,
                 tracks,
                 clips: Vec::new(),
+                bin: Some(Vec::new()),
                 extra: Default::default(),
             }));
             project.active_timeline_id = id.clone();

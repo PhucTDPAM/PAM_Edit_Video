@@ -320,6 +320,7 @@ mod tests {
             ten_bit: false,
             color_range: crate::ColorRange::Limited,
             hardware: false,
+            prefer_gpu: false,
             threads: 0,
         };
         let rate = FrameRate::from_int(25);

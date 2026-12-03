@@ -22,8 +22,9 @@ use crate::ui::{TimelineTool, TrackSize};
 
 /// The closest the timeline zooms: half a millisecond a pixel.
 pub const ZOOM_IN_LIMIT: f32 = 0.000_5;
-/// The farthest: a second and a half a pixel.
-pub const ZOOM_OUT_LIMIT: f32 = 1.5;
+/// The farthest: half a minute a pixel, so even a cut of hours shrinks to a
+/// sliver of the lanes.
+pub const ZOOM_OUT_LIMIT: f32 = 30.0;
 /// One step of the menu's zoom, as a factor.
 const ZOOM_STEP: f32 = 1.4;
 

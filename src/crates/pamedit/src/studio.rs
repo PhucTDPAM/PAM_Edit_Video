@@ -904,6 +904,8 @@ pub struct Studio {
     pub title_blocks: HashMap<String, ((u32, u32), (i32, i32))>,
     pub drop: Option<DropPlan>,
     pub project_sheet: crate::panes::project::ProjectPane,
+    /// PAM_Edit Video: the Random sheet.
+    pub random_sheet: crate::panes::random::RandomPane,
     pub captions: crate::panes::captions::CaptionsPane,
     pub speech: crate::panes::speech::SpeechPane,
     /// A file from the library lent the monitor and the speakers; see
@@ -965,6 +967,12 @@ pub struct Studio {
 /// The key a media item's art is kept under: the media id for its pictures
 /// and its default stream's waveform, and the id with the stream for the
 /// waveform of another stream a clip plays. Peaks and pending jobs share it.
+/// PAM_Edit Video: the pending and failed mark of a media's own waveform,
+/// asked for apart from its pictures.
+fn peaks_job_key(media_id: &str) -> String {
+    format!("{media_id}#peaks")
+}
+
 fn art_key(media_id: &str, stream: Option<u32>) -> String {
     match stream {
         None => media_id.to_owned(),
@@ -2067,6 +2075,7 @@ impl Studio {
             title_blocks: HashMap::new(),
             drop: None,
             project_sheet: crate::panes::project::ProjectPane::default(),
+            random_sheet: crate::panes::random::RandomPane::default(),
             captions: crate::panes::captions::CaptionsPane::default(),
             speech: crate::panes::speech::SpeechPane::default(),
             source: None,
@@ -3025,13 +3034,17 @@ impl Studio {
             .iter()
             .filter(|item| !item.placeholder && !item.path.is_empty())
             .filter(|item| {
-                !self.art_pending.contains(&item.id) && !self.art_failed.contains(&item.id)
-            })
-            .filter(|item| {
+                // PAM_Edit Video: the pictures and the waveform are asked
+                // for apart, each with its own pending and failed mark.
                 let needs_thumb = item.kind != model::MediaKind::Audio
+                    && !self.art_pending.contains(&item.id)
+                    && !self.art_failed.contains(&item.id)
                     && (!self.media.thumbs.contains_key(&item.id)
                         || !self.strips.contains_key(&item.id));
+                let waveform = peaks_job_key(&item.id);
                 let needs_peaks = (item.kind == model::MediaKind::Audio || item.has_audio)
+                    && !self.art_pending.contains(&waveform)
+                    && !self.art_failed.contains(&waveform)
                     && !self.peaks.contains_key(&item.id);
                 needs_thumb || needs_peaks
             })
@@ -3043,7 +3056,9 @@ impl Studio {
                 has_audio: item.has_audio,
                 duration: item.duration,
                 stream: None,
-                pictures: item.kind != model::MediaKind::Audio,
+                pictures: item.kind != model::MediaKind::Audio
+                    && !self.art_pending.contains(&item.id)
+                    && !self.art_failed.contains(&item.id),
                 range: item.color_range.map(pamedit_export::engine_range),
             })
             .collect();
@@ -3103,7 +3118,7 @@ impl Studio {
             // starting a decoder. Peaks already have their own disk cache in
             // pamedit-media; thumbnails and filmstrips are what used to be
             // recreated on every project open.
-            if stream.is_none() && kind != model::MediaKind::Audio {
+            if stream.is_none() && kind != model::MediaKind::Audio && pictures {
                 let cached = cached_media_art(&project_path, &id, &path, kind);
                 if let Some(image) = cached.thumbnail {
                     self.media.thumbs.insert(id.clone(), image);
@@ -3119,6 +3134,46 @@ impl Studio {
             if !pictures && !needs_peaks {
                 continue;
             }
+
+            // PAM_Edit Video: the media's own waveform reads the whole file
+            // - seconds off a hard disk - so it is a job of its own, and the
+            // thumbnail and filmstrip show without waiting for it.
+            if stream.is_none() {
+                let waveform = peaks_job_key(&id);
+                if needs_peaks
+                    && !self.art_pending.contains(&waveform)
+                    && !self.art_failed.contains(&waveform)
+                {
+                    self.art_pending.insert(waveform.clone());
+                    let (id, path, project) = (id.clone(), path.clone(), project_path.clone());
+                    spawn_art(
+                        move || {
+                            media_art(id, path, kind, true, duration, project, None, false, range)
+                        },
+                        move |studio, _, _, art: MediaArt| {
+                            studio.art_pending.remove(&waveform);
+                            match art.peaks {
+                                Some(peaks) => {
+                                    let key = art_key(&art.id, None);
+                                    let prefix = format!("{key}|");
+                                    studio.peaks.insert(key, peaks);
+                                    studio
+                                        .waves
+                                        .borrow_mut()
+                                        .retain(|key, _| !key.starts_with(&prefix));
+                                }
+                                None => {
+                                    studio.art_failed.insert(waveform);
+                                }
+                            }
+                        },
+                    );
+                }
+                if !pictures {
+                    continue;
+                }
+            }
+            let has_audio = has_audio && stream.is_some();
 
             self.art_pending.insert(key);
             let project = project_path.clone();
@@ -7568,6 +7623,11 @@ impl Studio {
                 pane.update(msg, self);
                 self.project_sheet = pane;
             }
+            crate::panes::Msg::Random(msg) => {
+                let mut pane = std::mem::take(&mut self.random_sheet);
+                pane.update(msg, self);
+                self.random_sheet = pane;
+            }
             crate::panes::Msg::Start(msg) => {
                 let mut pane = std::mem::take(&mut self.start);
                 pane.update(msg, self);
@@ -9599,7 +9659,8 @@ impl Studio {
         // The bin.
         // The Media shelves count the imports; what the editor made is
         // counted on its own shelf under Generated. See MediaBin::shows.
-        let items = &self.project().media;
+        // PAM_Edit Video: the active timeline's own bin.
+        let items: Vec<&model::MediaItem> = self.project().bin_media().collect();
         sync(&models.media, self.media.rows(self));
         let imported = |kind: Option<model::MediaKind>| {
             items
@@ -9655,10 +9716,11 @@ impl Studio {
         editor.set_project_output(format!("{width} × {height}").into());
         editor.set_project_rate(format!("{:.2} fps", self.frame_rate()).into());
         editor.set_project_duration(frames_timecode(self.duration(), self.frame_rate()).into());
-        editor.set_count_media(self.project().media.len() as i32);
+        editor.set_count_media(self.project().bin_media().count() as i32);
         editor.set_count_tracks(self.timeline().tracks.len() as i32);
         editor.set_count_clips(self.timeline().clips.len() as i32);
         app.set_project_sheet(self.project_sheet.data(self));
+        app.set_random_sheet(self.random_sheet.data(self));
 
         let rows = self.menu();
         editor.set_menu_height(Self::menu_height(&rows));
@@ -9884,11 +9946,9 @@ impl Studio {
             }
         }
         if picture {
+            // PAM_Edit Video: one row, the sheet says what and how much.
             rows.push(heading(t("clipMenu.random")));
-            rows.push(action("random-light", t("clipMenu.randomLight"), Glyph::Sparkle, "", !locked));
-            rows.push(action("random-medium", t("clipMenu.randomMedium"), Glyph::Sparkle, "", !locked));
-            rows.push(action("random-strong", t("clipMenu.randomStrong"), Glyph::Sparkle, "", !locked));
-            rows.push(action("random-flip", t("clipMenu.randomFlip"), Glyph::FlipH, "", !locked));
+            rows.push(action("random", t("clipMenu.randomOpen"), Glyph::Sparkle, "", !locked));
         }
         rows.push(rule());
         // One slot, two verbs: the sound is either on its picture or off it.
@@ -10871,7 +10931,85 @@ impl Studio {
 
     /// What a clip menu verb acts on: the selection when the clip is part
     /// of it, the clip alone otherwise; never a clip on a locked lane.
-    fn menu_targets(&self, id: &str) -> Vec<String> {
+    /// PAM_Edit Video: every video and still on the active timeline that is
+    /// not on a locked lane, for the Random sheet's whole-timeline scope.
+    pub(crate) fn unlocked_picture_clips(&self) -> Vec<String> {
+        self.timeline()
+            .clips
+            .iter()
+            .filter(|clip| {
+                matches!(clip.kind, model::ClipKind::Video | model::ClipKind::Image)
+                    && !self.locked(&clip.track_id)
+            })
+            .map(|clip| clip.id.clone())
+            .collect()
+    }
+
+    /// PAM_Edit Video: the Random sheet's Apply. Each clip draws its own
+    /// values from the ranges, as one undo step. The picture is nudged off
+    /// centre no further than its zoom leaves room for, so no edge shows.
+    pub(crate) fn randomize(&mut self, clip_ids: &[String], options: &crate::prefs::RandomOptions) {
+        let mut dice = Dice::new();
+        let mut commands = Vec::new();
+        for clip_id in clip_ids {
+            let Some(clip) = self.clip(clip_id) else { continue };
+            let kind = clip.kind;
+            if kind != model::ClipKind::Video && kind != model::ClipKind::Image {
+                continue;
+            }
+            let scale = if options.zoom {
+                dice.between(options.zoom_min, options.zoom_max) / 100.0
+            } else {
+                clip.scale
+            };
+            let (offset_x, offset_y) = if options.offset {
+                let room = ((scale - 1.0) / 2.0 * 0.8).max(0.0);
+                (Some(dice.between(-room, room)), Some(dice.between(-room, room)))
+            } else {
+                (None, None)
+            };
+            let rotation = options.rotate.then(|| {
+                (dice.between(-options.rotate_max, options.rotate_max) * 10.0).round() / 10.0
+            });
+            if options.zoom || options.offset || options.rotate {
+                commands.push(Command::SetClipTransform {
+                    clip_id: clip_id.clone(),
+                    scale: options.zoom.then_some(scale),
+                    offset_x,
+                    offset_y,
+                    rotation,
+                    stretch_x: None,
+                    stretch_y: None,
+                });
+            }
+            if options.flip {
+                commands.push(Command::UpdateClip {
+                    clip_id: clip_id.clone(),
+                    patch: ClipPatch {
+                        flip_h: Some(dice.between(0.0, 100.0) < options.flip_chance),
+                        ..Default::default()
+                    },
+                });
+            }
+            // A still has no rate.
+            if options.speed && kind == model::ClipKind::Video {
+                let speed =
+                    (dice.between(options.speed_min, options.speed_max) * 100.0).round() / 100.0;
+                commands.push(Command::SetClipSpeed {
+                    clip_id: clip_id.clone(),
+                    speed,
+                });
+            }
+        }
+        if commands.is_empty() {
+            return;
+        }
+        let count = clip_ids.len();
+        self.apply(Command::Batch { commands });
+        self.notify(&tf("random.applied", &[&count]), false);
+    }
+
+    pub(crate) fn menu_targets(&self, id: &str) -> Vec<String> {
         let ids = if self.selection.iter().any(|held| held == id) {
             self.selection.clone()
         } else {
@@ -11015,60 +11153,12 @@ impl Studio {
             }
             "reverse" => self.reverse_clip(id),
             "merge-render" => self.merge_render(id),
-            // PAM_Edit Video: each clip its own speed and zoom, drawn from
-            // the preset's ranges; the picture nudged off centre no further
-            // than the zoom leaves room for, so no edge shows.
-            "random-light" | "random-medium" | "random-strong" => {
-                let ((slow, fast), (small, large)) = match action {
-                    "random-light" => ((1.03, 1.08), (1.02, 1.05)),
-                    "random-medium" => ((1.05, 1.15), (1.03, 1.10)),
-                    _ => ((1.10, 1.25), (1.05, 1.15)),
-                };
-                let mut dice = Dice::new();
-                let mut commands = Vec::new();
-                for clip_id in self.menu_targets(id) {
-                    let Some(clip) = self.clip(&clip_id) else { continue };
-                    let kind = clip.kind;
-                    if kind != model::ClipKind::Video && kind != model::ClipKind::Image {
-                        continue;
-                    }
-                    let scale = dice.between(small, large);
-                    let room = (scale - 1.0) / 2.0 * 0.8;
-                    commands.push(Command::SetClipTransform {
-                        clip_id: clip_id.clone(),
-                        scale: Some(scale),
-                        offset_x: Some(dice.between(-room, room)),
-                        offset_y: Some(dice.between(-room, room)),
-                        rotation: None,
-                        stretch_x: None,
-                        stretch_y: None,
-                    });
-                    // A still has no rate.
-                    if kind == model::ClipKind::Video {
-                        let speed = (dice.between(slow, fast) * 100.0).round() / 100.0;
-                        commands.push(Command::SetClipSpeed { clip_id, speed });
-                    }
-                }
-                if !commands.is_empty() {
-                    self.apply(Command::Batch { commands });
-                }
-            }
-            "random-flip" => {
-                let mut dice = Dice::new();
-                let commands: Vec<Command> = self
-                    .menu_targets(id)
-                    .into_iter()
-                    .map(|clip_id| Command::UpdateClip {
-                        clip_id,
-                        patch: ClipPatch {
-                            flip_h: Some(dice.between(0.0, 1.0) < 0.5),
-                            ..Default::default()
-                        },
-                    })
-                    .collect();
-                if !commands.is_empty() {
-                    self.apply(Command::Batch { commands });
-                }
+            // PAM_Edit Video: the Random sheet, on the clips in hand.
+            "random" => {
+                self.menu_target = None;
+                self.handle(crate::panes::Msg::Random(
+                    crate::panes::random::RandomMsg::Open(id.to_owned()),
+                ));
             }
             // A clip that is part of the selection takes the selection with
             // it: Delete on one of five selected clips means the five.

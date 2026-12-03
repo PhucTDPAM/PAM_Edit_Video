@@ -343,6 +343,8 @@ struct MixInput {
     samples_sent: i64,
     /// How many samples this clip should contribute to the mix.
     clip_samples: i64,
+    /// PAM_Edit Video: where the clip starts on the timeline, in seconds.
+    starts_at: f64,
 }
 
 impl MixInput {
@@ -401,6 +403,19 @@ pub fn mix_to_file_at(
     destination: &Path,
     bit_rate: usize,
 ) -> Result<()> {
+    mix_to_file_until(clips, duration, destination, bit_rate, &|| false)
+}
+
+/// PAM_Edit Video: [`mix_to_file_at`], giving up as soon as `stop` says so:
+/// for an export that mixes its sound while its pictures render, and is
+/// cancelled or fails on the pictures' side.
+pub fn mix_to_file_until(
+    clips: &[AudioClip],
+    duration: f64,
+    destination: &Path,
+    bit_rate: usize,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<()> {
     ffi::init();
     // A bad chain is refused before any file is opened.
     for clip in clips {
@@ -427,6 +442,19 @@ pub fn mix_to_file_at(
                     path: path.to_path_buf(),
                 }
             })?;
+        // PAM_Edit Video: only the sound is read. Every other stream is
+        // discarded at the demuxer, so a clip's pictures - nine tenths of
+        // the file - are skipped over rather than read off the disk.
+        // SAFETY: the format context is live and not yet read from; the
+        // discard level is a plain field the demuxer reads per packet.
+        unsafe {
+            let context = input.as_mut_ptr();
+            for index in 0..(*context).nb_streams as usize {
+                if index != stream_index {
+                    (**(*context).streams.add(index)).discard = ffmpeg::sys::AVDiscard::ALL;
+                }
+            }
+        }
         let stream = input.stream(stream_index).expect("just found");
         let time_base = stream.time_base();
         // Where the stream's clock starts: taken off what is read, put
@@ -453,6 +481,7 @@ pub fn mix_to_file_at(
             done: false,
             samples_sent: 0,
             clip_samples: 0,
+            starts_at: clip.start,
         };
         let mut first = mix_input.next()?.ok_or_else(|| Error::NoAudioStream {
             path: path.to_path_buf(),
@@ -609,8 +638,18 @@ pub fn mix_to_file_at(
             .add(&first)
             .map_err(|error| ffi::fail("filter", &inputs[index].path, error))?;
     }
+    // PAM_Edit Video: rounds in a row the sink gave nothing; see below.
+    let mut idle = 0u32;
     'mix: loop {
+        if stop() {
+            return Err(Error::Ffi {
+                operation: "mix",
+                path: destination.to_path_buf(),
+                detail: "stopped".to_owned(),
+            });
+        }
         // Pull everything the sink has.
+        let mut pulled_any = false;
         loop {
             let mut mixed = Audio::empty();
             let pulled = {
@@ -619,6 +658,7 @@ pub fn mix_to_file_at(
             };
             match pulled {
                 Ok(()) => {
+                    pulled_any = true;
                     let remaining = total_samples - written_samples;
                     if remaining <= 0 {
                         break 'mix;
@@ -646,8 +686,19 @@ pub fn mix_to_file_at(
             }
         }
         // Push one frame from every input that still has one.
+        //
+        // PAM_Edit Video: from every input the mix has nearly reached, that
+        // is. A clip later on the timeline has had its first frame, which is
+        // all its delay needs to pad the silence before it; fed from the
+        // start, every clip of a two-hour timeline was read at once, round
+        // and round sixty-seven files on a hard disk, and its sound held in
+        // memory until its turn came. Should the graph still want more with
+        // nothing fed - a clip whose delay ran out early - everything is fed.
+        idle = if pulled_any { 0 } else { idle + 1 };
+        let stalled = idle >= MIX_STALL_ROUNDS;
+        let reached = written_samples as f64 / f64::from(MIX_RATE) + MIX_LOOKAHEAD;
         for input in inputs.iter_mut() {
-            if input.done {
+            if input.done || (!stalled && input.starts_at > reached) {
                 continue;
             }
             match input.next()? {
@@ -704,6 +755,15 @@ pub fn mix_to_file_at(
         .map_err(|error| ffi::fail("write trailer", destination, error))
 }
 
+/// PAM_Edit Video: how far ahead of the mix, in seconds, a clip's file
+/// starts being read.
+const MIX_LOOKAHEAD: f64 = 2.0;
+
+/// PAM_Edit Video: rounds the mix may give nothing before every input is
+/// fed, whatever its place: a clip cut so short its first frame was all
+/// trimmed has no frame to pad from, and the mix waits on it.
+const MIX_STALL_ROUNDS: u32 = 64;
+
 /// Joins an already-encoded video file and audio file into `output`.
 ///
 /// Streams are copied, not re-encoded: the picture is already exactly as
@@ -744,7 +804,12 @@ pub fn mux(video: &Path, audio: &Path, output: &Path) -> Result<()> {
         stream.set_parameters(audio_stream.parameters());
         stream.set_time_base(audio_tb);
     }
-    out.write_header_with(ffmpeg::dict! { "movflags" => "+faststart" })
+    // PAM_Edit Video: no `+faststart`. Moving the index to the front is a
+    // second pass over the whole file - another nine gigabytes read and
+    // written for a two-hour 1080p export - and it only matters to a file
+    // played from a web server as it downloads. Players and uploads take
+    // the file either way.
+    out.write_header()
         .map_err(|error| ffi::fail("write header", output, error))?;
     let out_video_tb = out
         .stream(0)

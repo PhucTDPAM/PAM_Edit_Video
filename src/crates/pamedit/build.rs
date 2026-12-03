@@ -87,6 +87,12 @@ fn main() {
             )
             .compile()
             .expect("could not embed the Windows icon");
+        // PAM_Edit Video: the GPU drivers read these two from the
+        // executable's export table (see main.rs), so they are exported.
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            println!("cargo:rustc-link-arg-bins=/EXPORT:NvOptimusEnablement,DATA");
+            println!("cargo:rustc-link-arg-bins=/EXPORT:AmdPowerXpressRequestHighPerformance,DATA");
+        }
     }
 
     // Three facts about the build that the built thing cannot ask for at run

@@ -289,6 +289,10 @@ pub struct ExportSpec {
     /// SDR timeline.
     #[serde(default)]
     pub hdr: Option<bool>,
+    /// PAM_Edit Video: encode on the GPU (NVENC and its kin), as the
+    /// window's sheet does. Off when absent.
+    #[serde(default)]
+    pub gpu_encode: Option<bool>,
 }
 
 /// What a request hands back. Serialised as the payload alone: the variant

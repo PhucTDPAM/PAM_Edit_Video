@@ -66,6 +66,8 @@ pub struct Preferences {
     pub magnet_default_applied: bool,
     /// PAM_Edit Video: the export sheet's file and render options.
     pub export_options: ExportOptions,
+    /// PAM_Edit Video: what the Random sheet changes, and by how much.
+    pub random: RandomOptions,
     /// Trim follow: while a clip's edge is dragged, the playhead rides the
     /// edge, so the monitor shows the exact frame the cut lands on. Off by
     /// default; the tray's button beside the hand turns it on.
@@ -206,6 +208,39 @@ mod tests {
     use super::*;
 
     const NAMES: [&str; 3] = ["Lime", "Sky", "Violet"];
+
+    /// PAM_Edit Video: the Random sheet's ranges.
+    #[test]
+    fn random_presets_are_recognised_and_ranges_kept_sane() {
+        let mut options = RandomOptions::default();
+        assert_eq!(options.preset_index(), 1, "medium out of the box");
+        options.preset(2);
+        assert_eq!(options.preset_index(), 2);
+        options.speed_max = 1.3;
+        assert_eq!(options.preset_index(), 3, "a typed range is custom");
+        options.flip = true;
+        options.preset(0);
+        assert!(options.flip, "a preset moves ranges, not switches");
+        let wild = RandomOptions {
+            speed_min: 9.0,
+            speed_max: 0.5,
+            zoom_min: 10.0,
+            flip_chance: 150.0,
+            scope: 7,
+            ..RandomOptions::default()
+        }
+        .sane();
+        assert_eq!((wild.speed_min, wild.speed_max), (0.5, 4.0));
+        assert_eq!(wild.zoom_min, 50.0);
+        assert_eq!(wild.flip_chance, 100.0);
+        assert_eq!(wild.scope, 1);
+        // Remembered and read back.
+        let json = serde_json::to_string(&wild).expect("writes");
+        let back: RandomOptions = serde_json::from_str(&json).expect("reads");
+        assert_eq!(back, wild);
+        let old: Preferences = serde_json::from_str("{}").expect("reads");
+        assert_eq!(old.random, RandomOptions::default());
+    }
 
     /// Nothing remembered is the first accent, which is the default.
     #[test]
@@ -359,6 +394,89 @@ mod tests {
         let older: Preferences = serde_json::from_str(r#"{"dark": true}"#).unwrap();
         assert_eq!(older.ui_scale, None);
         assert_eq!(older.scale_index(), 0);
+    }
+}
+
+/// PAM_Edit Video: the Random sheet's choices, remembered: which of a
+/// clip's properties are drawn at random, and from what range.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RandomOptions {
+    pub speed: bool,
+    pub speed_min: f64,
+    pub speed_max: f64,
+    pub zoom: bool,
+    /// Percent of the fitted size.
+    pub zoom_min: f64,
+    pub zoom_max: f64,
+    /// The picture nudged off centre, no further than the zoom leaves room.
+    pub offset: bool,
+    pub flip: bool,
+    /// Percent of clips flipped.
+    pub flip_chance: f64,
+    pub rotate: bool,
+    /// Degrees either way.
+    pub rotate_max: f64,
+    /// 0 the clips right-clicked or selected, 1 every clip on the timeline.
+    pub scope: usize,
+}
+
+impl Default for RandomOptions {
+    fn default() -> Self {
+        Self {
+            speed: true,
+            speed_min: 1.05,
+            speed_max: 1.15,
+            zoom: true,
+            zoom_min: 103.0,
+            zoom_max: 110.0,
+            offset: true,
+            flip: false,
+            flip_chance: 50.0,
+            rotate: false,
+            rotate_max: 2.0,
+            scope: 0,
+        }
+    }
+}
+
+impl RandomOptions {
+    /// The ready-made strengths: 0 light, 1 medium, 2 strong. Only the
+    /// ranges move; which properties are on stays the person's.
+    pub fn preset(&mut self, level: usize) {
+        let (speed, zoom, rotate) = match level {
+            0 => ((1.03, 1.08), (102.0, 105.0), 1.0),
+            1 => ((1.05, 1.15), (103.0, 110.0), 2.0),
+            _ => ((1.10, 1.25), (105.0, 115.0), 4.0),
+        };
+        (self.speed_min, self.speed_max) = speed;
+        (self.zoom_min, self.zoom_max) = zoom;
+        self.rotate_max = rotate;
+    }
+
+    /// Which preset the ranges are, or 3 when they are the person's own.
+    pub fn preset_index(&self) -> usize {
+        (0..3)
+            .find(|&level| {
+                let mut probe = self.clone();
+                probe.preset(level);
+                probe == *self
+            })
+            .unwrap_or(3)
+    }
+
+    /// Every range the right way round and within what a clip can take.
+    pub fn sane(mut self) -> Self {
+        let order = |low: f64, high: f64, floor: f64, ceil: f64| {
+            let (low, high) = (low.clamp(floor, ceil), high.clamp(floor, ceil));
+            if low <= high { (low, high) } else { (high, low) }
+        };
+        (self.speed_min, self.speed_max) = order(self.speed_min, self.speed_max, 0.1, 4.0);
+        (self.zoom_min, self.zoom_max) = order(self.zoom_min, self.zoom_max, 50.0, 300.0);
+        self.flip_chance = self.flip_chance.clamp(0.0, 100.0);
+        self.rotate_max = self.rotate_max.clamp(0.0, 45.0);
+        self.scope = self.scope.min(1);
+        self
     }
 }
 

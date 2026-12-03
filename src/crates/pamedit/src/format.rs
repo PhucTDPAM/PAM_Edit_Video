@@ -83,7 +83,7 @@ pub fn parse_bezier(text: &str, fallback: Bezier) -> Bezier {
 }
 
 /// The ruler's tick spacings, in seconds, finest to coarsest.
-const TICKS: [f32; 16] = [
+const TICKS: [f32; 18] = [
     1.0 / 30.0,
     0.1,
     0.25,
@@ -100,6 +100,8 @@ const TICKS: [f32; 16] = [
     600.0,
     1800.0,
     3600.0,
+    7200.0,
+    10800.0,
 ];
 
 pub fn tick_interval(seconds_per_pixel: f32) -> f32 {
@@ -107,7 +109,7 @@ pub fn tick_interval(seconds_per_pixel: f32) -> f32 {
         .iter()
         .copied()
         .find(|interval| interval / seconds_per_pixel >= 90.0)
-        .unwrap_or(3600.0)
+        .unwrap_or(10800.0)
 }
 
 // ─── the dialogs ────────────────────────────────────────────────────────────

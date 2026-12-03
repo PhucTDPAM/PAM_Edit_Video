@@ -3462,9 +3462,48 @@ mod tests {
     }
 
     #[test]
-    fn removing_media_sweeps_its_clips_from_every_timeline() {
-        let (mut editor, media_id, _) = fixture();
+    fn a_file_imported_for_a_new_timeline_stays_out_of_the_old_ones_bin() {
+        let (mut editor, old_media, _) = fixture();
+        let first = editor.project().active().id.clone();
         editor.apply(Command::AddTimeline).expect("adds");
+        let fresh = editor
+            .apply(media("/fresh.mp4", 4.0, true))
+            .expect("adds")
+            .created_id
+            .expect("a new id");
+        assert!(editor.project().active().bin_shows(&fresh));
+        let old = |editor: &Editor| {
+            editor
+                .project()
+                .timelines
+                .iter()
+                .find(|timeline| timeline.id == first)
+                .cloned()
+                .expect("there")
+        };
+        assert!(!old(&editor).bin_shows(&fresh));
+        assert!(old(&editor).bin_shows(&old_media));
+        // The old timeline's file imported again joins the new bin, once.
+        let path = editor.project().media_by_id(&old_media).expect("there").path.clone();
+        let Command::AddMedia { mut item } = media("/x", 1.0, true) else {
+            unreachable!()
+        };
+        item.path = path;
+        let joined = editor.apply(Command::AddMedia { item }).expect("adds");
+        assert_eq!(joined.created_id.as_deref(), Some(old_media.as_str()));
+        assert!(editor.project().active().bin_shows(&old_media));
+        assert_eq!(editor.project().media.len(), 2);
+    }
+
+    #[test]
+    fn removing_media_from_one_timelines_bin_leaves_the_others_alone() {
+        let (mut editor, media_id, _) = fixture();
+        let first = editor.project().active().id.clone();
+        let first_clips = editor.project().active().clips.len();
+        editor.apply(Command::AddTimeline).expect("adds");
+        // PAM_Edit Video: a new timeline's bin starts empty.
+        assert!(!editor.project().active().bin_shows(&media_id));
+        assert_eq!(editor.project().bin_media().count(), 0);
         let track_id = editor.project().active().tracks[0].id.clone();
         editor
             .apply(Command::AddClip {
@@ -3474,7 +3513,30 @@ mod tests {
                 ripple: false,
             })
             .expect("adds");
+        // A clip of it puts it in view.
+        assert!(editor.project().active().bin_shows(&media_id));
 
+        editor
+            .apply(Command::RemoveMedia {
+                media_id: media_id.clone(),
+            })
+            .expect("removes");
+        // Off this timeline only: the first keeps the file and its clips.
+        assert!(editor.project().active().clips.is_empty());
+        assert_eq!(editor.project().media.len(), 1);
+        let kept = editor
+            .project()
+            .timelines
+            .iter()
+            .find(|timeline| timeline.id == first)
+            .expect("still there");
+        assert_eq!(kept.clips.len(), first_clips);
+        assert!(kept.bin_shows(&media_id));
+
+        // Removed from the last bin that holds it, it leaves the project.
+        editor
+            .apply(Command::SelectTimeline { timeline_id: first })
+            .expect("selects");
         editor
             .apply(Command::RemoveMedia {
                 media_id: media_id.clone(),
@@ -3487,7 +3549,7 @@ mod tests {
                 .timelines
                 .iter()
                 .all(|timeline| timeline.clips.is_empty()),
-            "the inactive timeline's clip is swept too, not left dangling"
+            "no clip is left dangling"
         );
 
         // Removing what is already gone is a tolerated no-op.

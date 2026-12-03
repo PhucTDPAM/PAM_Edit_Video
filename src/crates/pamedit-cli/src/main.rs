@@ -126,6 +126,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     // A crash names the module it happened in on standard error, as the
     // window's does; see pamedit-host's crash.rs.
     pamedit_host::crash::catch();
+    // PAM_Edit Video: the engine's log on standard error when asked for,
+    // e.g. PAMEDIT_LOG=info, so an export's timings can be read.
+    if std::env::var_os("PAMEDIT_LOG").is_some() {
+        let _ = pamedit_host::logs::open_console(None);
+    }
+    // PAM_Edit Video: decode on the platform's hardware, as the window does.
+    pamedit_media::set_hardware_decode(true);
     match Cli::parse().command {
         Command::Probe { path } => probe(&path),
         Command::Render {

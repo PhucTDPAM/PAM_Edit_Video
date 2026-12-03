@@ -477,6 +477,18 @@ pub fn filmstrip_between(
     Ok(strip)
 }
 
+/// PAM_Edit Video: a filmstrip's reader decodes on the discrete card where
+/// there is one: one reader, two dozen seeks, three times the CPU's speed
+/// once the decoder is open. A single still stays on the CPU, which opens
+/// in a fraction of the card's 400 ms.
+fn strip_decode(options: DecodeOptions) -> DecodeOptions {
+    if pamedit_media::hardware::on_discrete_card() {
+        options.accelerated(pamedit_media::HwDevice::D3d11va)
+    } else {
+        options
+    }
+}
+
 /// One pass through the footage from `from`, each tile taking the first
 /// frame at or past its instant. Exact, and cheap while the pass is short.
 fn read_through(
@@ -488,7 +500,7 @@ fn read_through(
     height: u32,
     tiles: &mut [Option<Frame>],
 ) -> Result<(), String> {
-    let mut options = DecodeOptions::default().scaled_to(width, height);
+    let mut options = strip_decode(DecodeOptions::default().scaled_to(width, height));
     if from > 0.0 {
         options = options.starting_at(Rational::approximate(from).unwrap_or(Rational::ZERO));
     }
@@ -537,9 +549,11 @@ fn seek_each(
 ) -> Result<(), String> {
     let mut decoder = Decoder::open(
         path,
-        &DecodeOptions::default()
-            .scaled_to(width, height)
-            .nearest_keyframes(),
+        &strip_decode(
+            DecodeOptions::default()
+                .scaled_to(width, height)
+                .nearest_keyframes(),
+        ),
     )
     .map_err(describe)?;
     for (index, tile) in tiles.iter_mut().enumerate() {

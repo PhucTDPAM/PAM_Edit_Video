@@ -160,9 +160,27 @@ impl MediaBin {
                 }
                 spawn_in_project(
                     move || {
-                        paths
-                            .iter()
-                            .map(|path| media::probe(&path.to_string_lossy()))
+                        // PAM_Edit Video: the files are read side by side,
+                        // eight at a time, and kept in the order picked: a
+                        // probe is mostly waiting on the disk, a quarter of a
+                        // second a file off a hard drive, and one after
+                        // another a drop of twenty took five seconds to show.
+                        let mut results: Vec<Option<Result<_, String>>> =
+                            (0..paths.len()).map(|_| None).collect();
+                        for (paths, slots) in paths.chunks(8).zip(results.chunks_mut(8)) {
+                            std::thread::scope(|scope| {
+                                for (path, slot) in paths.iter().zip(slots.iter_mut()) {
+                                    scope.spawn(move || {
+                                        *slot = Some(media::probe(&path.to_string_lossy()));
+                                    });
+                                }
+                            });
+                        }
+                        results
+                            .into_iter()
+                            .map(|result| {
+                                result.unwrap_or_else(|| Err("the file could not be read".to_owned()))
+                            })
                             .collect::<Vec<_>>()
                     },
                     |studio, _, _, results| studio.handle(Msg::Media(MediaMsg::Imported(results))),
@@ -276,7 +294,8 @@ impl MediaBin {
             .into_iter()
             .filter(|item| self.selected.contains(&item.id))
             .collect();
-        for item in &project.media {
+        // PAM_Edit Video: never a file another timeline's bin holds.
+        for item in project.bin_media() {
             if self.selected.contains(&item.id) && !ordered.iter().any(|held| held.id == item.id) {
                 ordered.push(item);
             }
@@ -325,9 +344,9 @@ impl MediaBin {
 
     /// The items the bin shows, filtered and in the chosen order.
     fn visible<'a>(&self, project: &'a Project) -> Vec<&'a MediaItem> {
+        // PAM_Edit Video: the active timeline's own bin.
         let mut visible: Vec<&MediaItem> = project
-            .media
-            .iter()
+            .bin_media()
             .filter(|item| Self::shows(self.filter, item))
             .collect();
         match self.sort {

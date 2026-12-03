@@ -570,7 +570,7 @@ impl Api {
             bitrate_kbps: 0,
             color_range,
             hdr,
-            gpu_encode: false,
+            gpu_encode: spec.gpu_encode.unwrap_or(false),
             audio_kbps: 192,
             encoder_threads: 0,
         };

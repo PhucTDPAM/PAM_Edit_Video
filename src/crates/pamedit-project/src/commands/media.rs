@@ -16,14 +16,29 @@ pub(super) fn apply(
 ) -> Result<Outcome, CommandError> {
     match command {
         Command::AddMedia { item } => {
-            if project
+            if let Some(existing) = project
                 .media
                 .iter()
-                .any(|existing| existing.path == item.path)
+                .find(|existing| existing.path == item.path)
+                .map(|existing| existing.id.clone())
             {
-                return Ok(Outcome::default());
+                // PAM_Edit Video: a file another timeline's bin holds joins
+                // this one's; already here, nothing changes.
+                if project.active().bin_shows(&existing) {
+                    return Ok(Outcome::default());
+                }
+                if let Some(bin) = project.active_mut().bin.as_mut() {
+                    bin.push(existing.clone());
+                }
+                return Ok(Outcome {
+                    created_id: Some(existing),
+                    applied: true,
+                });
             }
             let id = mint.next("m");
+            if let Some(bin) = project.active_mut().bin.as_mut() {
+                bin.push(id.clone());
+            }
             project.media.push(MediaItem {
                 id: id.clone(),
                 path: item.path,
@@ -126,6 +141,35 @@ pub(super) fn apply(
             Ok(Outcome {
                 created_id: None,
                 applied: true,
+            })
+        }
+
+        Command::RemoveMedia { media_id } if project.active().bin.is_some() => {
+            // PAM_Edit Video: out of this timeline's bin, and off this
+            // timeline; the other timelines keep the file and their clips of
+            // it. Only when no timeline holds it any more does it leave the
+            // project.
+            let timeline = project.active_mut();
+            let mut applied = false;
+            if let Some(bin) = timeline.bin.as_mut() {
+                let count = bin.len();
+                bin.retain(|held| *held != media_id);
+                applied |= bin.len() != count;
+            }
+            let clip_count = timeline.clips.len();
+            timeline.clips.retain(|clip| clip.media_id != media_id);
+            applied |= timeline.clips.len() != clip_count;
+            let held_elsewhere = project.timelines.iter().any(|timeline| {
+                timeline.id != project.active_timeline_id && timeline.bin_shows(&media_id)
+            });
+            if !held_elsewhere {
+                let media_count = project.media.len();
+                project.media.retain(|item| item.id != media_id);
+                applied |= project.media.len() != media_count;
+            }
+            Ok(Outcome {
+                created_id: None,
+                applied,
             })
         }
 

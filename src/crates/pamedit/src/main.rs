@@ -11,6 +11,20 @@ mod launch;
 
 use launch::Launch;
 
+/// PAM_Edit Video: asks NVIDIA's driver to run this program on the card
+/// rather than an Intel chip beside it. The driver looks the symbol up in
+/// the executable by name; the value 1 means the high-performance GPU.
+#[cfg(target_os = "windows")]
+#[unsafe(no_mangle)]
+#[used]
+pub static NvOptimusEnablement: u32 = 1;
+
+/// AMD's driver's spelling of the same request.
+#[cfg(target_os = "windows")]
+#[unsafe(no_mangle)]
+#[used]
+pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
+
 fn main() -> Result<(), slint::PlatformError> {
     // First of all, so that even `--version` says where it crashed if it
     // does: v0.2.7-rc.4's Windows on ARM build died there with nothing

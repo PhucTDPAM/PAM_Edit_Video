@@ -139,9 +139,21 @@ pub struct DecodeOptions {
     /// pre-chain runs, since those are FFmpeg filters on eight bits. See
     /// [`Frame::signal`].
     pub deep: bool,
+    /// PAM_Edit Video: hand a picture decoded on the D3D11 device over as
+    /// it is, in the GPU's memory ([`Picture::Native`]), where nothing has
+    /// to be done to it: eight bits, video range, BT.709 or untagged, at
+    /// its own size, unturned and unfiltered. For an export whose encoder
+    /// takes such pictures; [`FrameSource::next_frame`] still converts.
+    pub native: bool,
 }
 
 impl DecodeOptions {
+    /// PAM_Edit Video: see [`DecodeOptions::native`].
+    pub fn native(mut self, native: bool) -> Self {
+        self.native = native;
+        self
+    }
+
     /// Seeks to `start` before decoding.
     pub fn starting_at(mut self, start: Rational) -> Self {
         self.start = Some(start);
@@ -542,6 +554,89 @@ fn video_filter(
     parts.join(",")
 }
 
+/// PAM_Edit Video: a picture as the D3D11 decoder left it, NV12 in the
+/// GPU's memory; see [`DecodeOptions::native`].
+pub struct NativePicture {
+    pub(crate) frame: Video,
+    /// The stream is tagged BT.709; untagged reads as BT.601, as the
+    /// filtergraph would read it.
+    bt709: bool,
+}
+
+impl NativePicture {
+    /// The picture's width.
+    pub fn width(&self) -> u32 {
+        self.frame.width()
+    }
+
+    /// The picture's height.
+    pub fn height(&self) -> u32 {
+        self.frame.height()
+    }
+
+    /// The picture as an RGBA frame, the way the decoder would have given
+    /// it: copied back from the GPU and converted with the stream's
+    /// matrix from video range.
+    pub fn to_frame(&self) -> Result<Frame> {
+        let fail = |detail: String| Error::Probe {
+            path: PathBuf::new(),
+            detail,
+        };
+        let copy = crate::hardware::download(&self.frame)
+            .map_err(|error| fail(format!("could not copy a frame back: {error}")))?;
+        let (width, height) = (copy.width(), copy.height());
+        let mut scaler = ffmpeg::software::scaling::Context::get(
+            copy.format(),
+            width,
+            height,
+            Pixel::RGBA,
+            width,
+            height,
+            ffmpeg::software::scaling::Flags::BILINEAR,
+        )
+        .map_err(|error| fail(format!("could not convert a frame: {error}")))?;
+        // SAFETY: a live context; the coefficient tables are static.
+        unsafe {
+            let coefficients = ffmpeg::sys::sws_getCoefficients(if self.bt709 {
+                ffmpeg::sys::SWS_CS_ITU709
+            } else {
+                ffmpeg::sys::SWS_CS_DEFAULT
+            });
+            ffmpeg::sys::sws_setColorspaceDetails(
+                scaler.as_mut_ptr(),
+                coefficients,
+                0,
+                coefficients,
+                1,
+                0,
+                1 << 16,
+                1 << 16,
+            );
+        }
+        let mut rgba = Video::empty();
+        scaler
+            .run(&copy, &mut rgba)
+            .map_err(|error| fail(format!("could not convert a frame: {error}")))?;
+        let row = width as usize * 4;
+        let stride = rgba.stride(0);
+        let data = rgba.data(0);
+        let mut pixels = Vec::with_capacity(row * height as usize);
+        for y in 0..height as usize {
+            pixels.extend_from_slice(&data[y * stride..y * stride + row]);
+        }
+        Frame::from_rgba(width, height, pixels)
+            .ok_or_else(|| fail("a converted frame came out the wrong size".to_owned()))
+    }
+}
+
+/// PAM_Edit Video: what [`Decoder::next_picture`] hands back.
+pub enum Picture {
+    /// An RGBA frame, as [`FrameSource::next_frame`] gives.
+    Frame(Frame),
+    /// The decoder's own surface; see [`DecodeOptions::native`].
+    Native(NativePicture),
+}
+
 /// One decoded picture, before the filtergraph.
 struct Source {
     frame: Video,
@@ -589,6 +684,9 @@ pub struct Decoder {
     position: Option<Rational>,
     /// What the stream says its colour is.
     color: ColorSignal,
+    /// PAM_Edit Video: pictures stay on the device where they need nothing
+    /// done to them; see [`DecodeOptions::native`].
+    native: bool,
 }
 
 impl Decoder {
@@ -699,7 +797,25 @@ impl Decoder {
             produced: 0,
             position: None,
             color,
+            native: false,
         };
+        // PAM_Edit Video: see `DecodeOptions::native` for what qualifies.
+        this.native = options.native
+            && matches!(this.hardware, Some((HwDevice::D3d11va, _)))
+            && rotation == 0
+            && options.pre_chain.is_none()
+            && options.filter_chain.is_none()
+            && options.color_range.is_none()
+            && !options.looping
+            && !options.keyframes_only
+            && (width, height) == coded
+            && deep_output(options, Some(&color)).is_none()
+            && !color.is_wide()
+            && color.range == ffmpeg::color::Range::MPEG
+            && matches!(
+                color.matrix,
+                ffmpeg::color::Space::BT709 | ffmpeg::color::Space::Unspecified
+            );
         if let Some(start) = options.start
             && !start.is_zero()
         {
@@ -732,6 +848,12 @@ impl Decoder {
             let raw = context.as_mut_ptr();
             (*raw).thread_type = ffmpeg::sys::FF_THREAD_FRAME | ffmpeg::sys::FF_THREAD_SLICE;
             (*raw).thread_count = i32::from(options.threads);
+            // PAM_Edit Video: surfaces handed on to the encoder are held
+            // there for a while - in the queues and inside NVENC - and the
+            // decoder needs that many more in its pool.
+            if options.native && device.is_some() {
+                (*raw).extra_hw_frames = 48;
+            }
         }
         let accelerated = device.and_then(|device| {
             device
@@ -828,7 +950,10 @@ impl Decoder {
                         .and_then(|ticks| ffi::seconds(ticks, self.time_base))
                         .map(|pts| pts - self.start);
                     if let Some((device, format)) = self.hardware {
-                        if frame.format() == format {
+                        if frame.format() == format && self.native {
+                            // PAM_Edit Video: kept on the device; copied
+                            // back only if it has to be, in `deliver`.
+                        } else if frame.format() == format {
                             frame = match hardware::download(&frame) {
                                 Ok(copy) => copy,
                                 Err(error) => {
@@ -1014,15 +1139,59 @@ impl Decoder {
         Ok(graph)
     }
 
+    /// PAM_Edit Video: a decoded picture as what the caller is handed: the
+    /// device's surface itself where it qualifies (see
+    /// [`DecodeOptions::native`]), else converted to RGBA.
+    fn deliver(&mut self, frame: &Video) -> Result<Picture> {
+        if self.native
+            && let Some((_, format)) = self.hardware
+            && frame.format() == format
+        {
+            if hardware::software_format(frame) == Some(Pixel::NV12)
+                && frame.width() == self.width
+                && frame.height() == self.height
+            {
+                return Ok(Picture::Native(NativePicture {
+                    frame: share(frame),
+                    bt709: self.color.matrix == ffmpeg::color::Space::BT709,
+                }));
+            }
+            let copy = hardware::download(frame)
+                .map_err(|error| ffi::fail("copy a frame back", &self.path, error))?;
+            return Ok(Picture::Frame(self.convert(&copy)?));
+        }
+        Ok(Picture::Frame(self.convert(frame)?))
+    }
+
+    /// PAM_Edit Video: [`FrameSource::next_frame`], but a picture that can
+    /// stay on the device does; see [`DecodeOptions::native`].
+    pub fn next_picture(&mut self) -> Result<Option<Picture>> {
+        if self
+            .options
+            .max_frames
+            .is_some_and(|limit| self.produced >= limit)
+        {
+            return Ok(None);
+        }
+        let picture = match self.options.frame_rate {
+            Some(rate) => self.next_paced(rate)?,
+            None => self.next_unpaced()?,
+        };
+        if picture.is_some() {
+            self.produced += 1;
+        }
+        Ok(picture)
+    }
+
     /// Without pacing: every source frame, in order.
-    fn next_unpaced(&mut self) -> Result<Option<Frame>> {
+    fn next_unpaced(&mut self) -> Result<Option<Picture>> {
         let Some(source) = self.next_source()? else {
             if self.options.looping
                 && let Some(last) = self.current.as_ref()
             {
                 self.position = last.pts;
                 let frame = share(&last.frame);
-                return Ok(Some(self.convert(&frame)?));
+                return Ok(Some(self.deliver(&frame)?));
             }
             return Ok(None);
         };
@@ -1032,16 +1201,16 @@ impl Decoder {
         // reference and keeps the original, as the paced path does.
         let frame = if self.options.looping {
             let reference = share(&source.frame);
-            self.convert(&reference)?
+            self.deliver(&reference)?
         } else {
-            self.convert(&source.frame)?
+            self.deliver(&source.frame)?
         };
         self.current = Some(source);
         Ok(Some(frame))
     }
 
     /// With pacing: the source frame on screen at the next output instant.
-    fn next_paced(&mut self, rate: FrameRate) -> Result<Option<Frame>> {
+    fn next_paced(&mut self, rate: FrameRate) -> Result<Option<Picture>> {
         let target = self.origin + rate.frame_duration() * Rational::from_int(self.tick as i64);
 
         // Advance until `pending` is the first frame after the target, so
@@ -1082,7 +1251,7 @@ impl Decoder {
         self.position = Some(target);
         self.tick += 1;
         let frame = share(&current.frame);
-        Ok(Some(self.convert(&frame)?))
+        Ok(Some(self.deliver(&frame)?))
     }
 }
 
@@ -1107,21 +1276,11 @@ impl FrameSource for Decoder {
     }
 
     fn next_frame(&mut self) -> Result<Option<Frame>> {
-        if self
-            .options
-            .max_frames
-            .is_some_and(|limit| self.produced >= limit)
-        {
-            return Ok(None);
+        match self.next_picture()? {
+            Some(Picture::Frame(frame)) => Ok(Some(frame)),
+            Some(Picture::Native(native)) => native.to_frame().map(Some),
+            None => Ok(None),
         }
-        let frame = match self.options.frame_rate {
-            Some(rate) => self.next_paced(rate)?,
-            None => self.next_unpaced()?,
-        };
-        if frame.is_some() {
-            self.produced += 1;
-        }
-        Ok(frame)
     }
 }
 

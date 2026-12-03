@@ -4606,7 +4606,7 @@ dependencies = [
 
 [[package]]
 name = "pamedit"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "dirs",
  "image",
@@ -4639,7 +4639,7 @@ dependencies = [
 
 [[package]]
 name = "pamedit-android"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "android-build",
  "android_logger",
@@ -4652,7 +4652,7 @@ dependencies = [
 
 [[package]]
 name = "pamedit-api"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "base64 0.22.1",
  "pamedit-core",
@@ -4668,7 +4668,7 @@ dependencies = [
 
 [[package]]
 name = "pamedit-cli"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "clap",
  "pamedit-api",
@@ -4683,11 +4683,11 @@ dependencies = [
 
 [[package]]
 name = "pamedit-core"
-version = "0.2.7"
+version = "0.2.8"
 
 [[package]]
 name = "pamedit-effects"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "naga",
  "pamedit-core",
@@ -4699,7 +4699,7 @@ dependencies = [
 
 [[package]]
 name = "pamedit-export"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "log",
  "pamedit-core",
@@ -4713,7 +4713,7 @@ dependencies = [
 
 [[package]]
 name = "pamedit-host"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "cpal",
  "libc",
@@ -4737,7 +4737,7 @@ dependencies = [
 
 [[package]]
 name = "pamedit-media"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "ffmpeg-the-third",
  "libc",
@@ -4748,7 +4748,7 @@ dependencies = [
 
 [[package]]
 name = "pamedit-project"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "pamedit-core",
  "serde",
@@ -4758,7 +4758,7 @@ dependencies = [
 
 [[package]]
 name = "pamedit-render"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "half",
  "log",
@@ -4770,7 +4770,7 @@ dependencies = [
 
 [[package]]
 name = "pamedit-server"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "getrandom 0.3.4",
  "pamedit-api",
@@ -4787,7 +4787,7 @@ dependencies = [
 
 [[package]]
 name = "pamedit-speech"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "bzip2 0.6.1",
  "log",
@@ -4805,7 +4805,7 @@ dependencies = [
 
 [[package]]
 name = "pamedit-text"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "fontdb 0.23.0",
  "memmap2",
@@ -4819,7 +4819,7 @@ dependencies = [
 
 [[package]]
 name = "pamedit-vision"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "ort",
  "pamedit-core",

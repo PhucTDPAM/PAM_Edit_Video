@@ -83,7 +83,12 @@ pub enum ExportMsg {
     /// way Premiere's Queue button hands off to Media Encoder.
     QuickEnqueue,
     /// A queued render's worker reporting where it is.
-    QueueProgress { id: u64, fraction: f32 },
+    QueueProgress {
+        id: u64,
+        fraction: f32,
+        /// PAM_Edit Video: what it is doing, in the person's language.
+        stage: String,
+    },
     /// A queued render's worker is done.
     QueueFinished {
         id: u64,
@@ -94,6 +99,12 @@ pub enum ExportMsg {
     QueueRemove(i32),
     /// Every finished, failed or stopped row cleared.
     QueueClearFinished,
+    /// PAM_Edit Video: the queue's Render: waiting rows render, top to
+    /// bottom. Queueing alone starts nothing.
+    QueueRender,
+    /// PAM_Edit Video: the queue's Stop: the running render is stopped and
+    /// goes back to waiting, and nothing more starts until Render.
+    QueueStop,
     /// PAM_Edit Video: one of the sheet's file and render options, by key,
     /// as the sheet's generic `option` callback reports it.
     OptionChanged { key: String, value: String },
@@ -122,6 +133,10 @@ pub struct QueueItem {
     request: Option<pamedit_export::ExportRequest>,
     state: QueueState,
     progress: f32,
+    /// PAM_Edit Video: what the running render is doing, and when it
+    /// started, for the row's time left.
+    stage: String,
+    started_at: Option<std::time::Instant>,
 }
 
 /// The export sheet's state.
@@ -165,6 +180,9 @@ pub struct ExportPane {
     /// the project each row was queued from.
     queue: Vec<QueueItem>,
     next_queue_id: u64,
+    /// PAM_Edit Video: Render was pressed and the queue works through its
+    /// waiting rows; off after Stop, or when none is left.
+    queue_armed: bool,
     /// PAM_Edit Video: a frame size of the person's own, for the rung past
     /// the ladder's end.
     custom_width: u32,
@@ -201,6 +219,7 @@ impl Default for ExportPane {
             started_at: None,
             queue: Vec::new(),
             next_queue_id: 1,
+            queue_armed: false,
             custom_width: 1920,
             custom_height: 1080,
             target_mb: String::new(),
@@ -303,7 +322,7 @@ impl ExportPane {
             }
             // While the queue renders, Export joins it rather than
             // being refused.
-            ExportMsg::Start if self.queue_busy() => self.enqueue(studio, false),
+            ExportMsg::Start if self.queue_running() => self.enqueue(studio, false),
             ExportMsg::Start => self.start(studio),
             ExportMsg::Overwrite => {
                 if std::mem::take(&mut self.confirming_queue) {
@@ -322,21 +341,31 @@ impl ExportPane {
                     self.open = false;
                 }
             }
-            ExportMsg::QueueProgress { id, fraction } => {
+            ExportMsg::QueueProgress {
+                id,
+                fraction,
+                stage,
+            } => {
                 if let Some(item) = self.queue.iter_mut().find(|item| item.id == id)
                     && item.state == QueueState::Running
                 {
                     item.progress = fraction.clamp(0.0, 1.0);
+                    item.stage = stage;
                 }
             }
             ExportMsg::QueueFinished { id, result } => {
                 let Some(item) = self.queue.iter_mut().find(|item| item.id == id) else {
                     return;
                 };
+                // Stopped and sent back to waiting: its end is old news.
+                if item.state == QueueState::Waiting {
+                    return;
+                }
                 let name = file_stem(&item.output);
                 match result {
                     Ok(written) => {
                         item.state = QueueState::Done;
+                        item.request = None;
                         item.progress = 1.0;
                         when_rendered(studio, &written);
                         studio.notify(&tf("export.queueItemFinished", &[&name]), false);
@@ -356,12 +385,35 @@ impl ExportPane {
                 else {
                     return;
                 };
+                // PAM_Edit Video: the row goes in every state; a running
+                // render is stopped first, and its late end finds no row.
                 if item.state == QueueState::Running {
-                    // Stops at the next frame; its row stays, saying so.
                     studio.host.exporter.cancel();
-                    item.state = QueueState::Cancelled;
-                } else {
-                    self.queue.remove(index as usize);
+                }
+                self.queue.remove(index as usize);
+                if !self.queue.iter().any(|item| item.state == QueueState::Waiting) {
+                    self.queue_armed = false;
+                }
+            }
+            ExportMsg::QueueRender => {
+                if self.queue.iter().any(|item| item.state == QueueState::Waiting) {
+                    self.queue_armed = true;
+                }
+            }
+            ExportMsg::QueueStop => {
+                self.queue_armed = false;
+                if let Some(item) = self
+                    .queue
+                    .iter_mut()
+                    .find(|item| item.state == QueueState::Running)
+                {
+                    studio.host.exporter.cancel();
+                    // Back to waiting, to start over at the next Render; its
+                    // stopped worker's end finds it no longer running.
+                    item.state = QueueState::Waiting;
+                    item.progress = 0.0;
+                    item.stage.clear();
+                    item.started_at = None;
                 }
             }
             ExportMsg::OptionChanged { key, value } => self.set_option(studio, &key, &value),
@@ -636,12 +688,7 @@ impl ExportPane {
                     } else {
                         0.0
                     };
-                    let stage = match progress.stage {
-                        "rendering" => t("export.renderingVideo"),
-                        "mixing audio" => t("export.mixingAudio"),
-                        "muxing" => t("export.finalisingFile"),
-                        other => other.to_owned(),
-                    };
+                    let stage = stage_name(progress.stage);
                     on_ui(move |studio, _, _| {
                         studio.handle(Msg::Export(ExportMsg::Progress { fraction, stage }));
                     });
@@ -683,6 +730,8 @@ impl ExportPane {
             request: Some(request),
             state: QueueState::Waiting,
             progress: 0.0,
+            stage: String::new(),
+            started_at: None,
         });
         let place = self
             .queue
@@ -690,11 +739,14 @@ impl ExportPane {
             .filter(|item| matches!(item.state, QueueState::Waiting | QueueState::Running))
             .count();
         studio.notify(&tf("export.addedToQueue", &[&place]), false);
+        if !self.queue_armed {
+            studio.notify(&t("export.queuePressRender"), false);
+        }
     }
 
     /// Starts the first waiting render when nothing holds the exporter.
     fn pump(&mut self, studio: &mut Studio) {
-        if self.queue.iter().any(|item| item.state == QueueState::Running) {
+        if !self.queue_armed || self.queue.iter().any(|item| item.state == QueueState::Running) {
             return;
         }
         let Some(index) = self
@@ -702,6 +754,8 @@ impl ExportPane {
             .iter()
             .position(|item| item.state == QueueState::Waiting)
         else {
+            // Nothing left to render: Render again for what is queued next.
+            self.queue_armed = false;
             return;
         };
         // An export now, or a stopped render still unwinding: this is asked
@@ -710,12 +764,15 @@ impl ExportPane {
             return;
         };
         let item = &mut self.queue[index];
-        let Some(request) = item.request.take() else {
+        // Kept, so a stopped render can wait and start over.
+        let Some(request) = item.request.clone() else {
             item.state = QueueState::Failed(t("export.nothingTimelineExport"));
             return;
         };
         item.state = QueueState::Running;
         item.progress = 0.0;
+        item.stage = t("export.renderingVideo");
+        item.started_at = Some(std::time::Instant::now());
         let id = item.id;
         let compositor = studio.host.monitor.off_thread();
         let low = studio.prefs.export_options.low_priority;
@@ -731,8 +788,13 @@ impl ExportPane {
                     } else {
                         0.0
                     };
+                    let stage = stage_name(progress.stage);
                     on_ui(move |studio, _, _| {
-                        studio.handle(Msg::Export(ExportMsg::QueueProgress { id, fraction }));
+                        studio.handle(Msg::Export(ExportMsg::QueueProgress {
+                            id,
+                            fraction,
+                            stage,
+                        }));
                     });
                 })
             },
@@ -807,11 +869,16 @@ impl ExportPane {
         studio.prefs.save(&studio.host.dirs);
     }
 
-    /// The queue holds the exporter or will: a render running or waiting.
+    /// The queue holds the exporter or will: a render running, or Render
+    /// pressed with rows waiting.
     fn queue_busy(&self) -> bool {
-        self.queue
-            .iter()
-            .any(|item| matches!(item.state, QueueState::Waiting | QueueState::Running))
+        self.queue_running()
+            || (self.queue_armed && self.queue.iter().any(|item| item.state == QueueState::Waiting))
+    }
+
+    /// A queued render is running now.
+    fn queue_running(&self) -> bool {
+        self.queue.iter().any(|item| item.state == QueueState::Running)
     }
 
     /// "Render 2/5 · 42%" for the title strip while the queue works;
@@ -856,7 +923,26 @@ impl ExportPane {
                 },
                 status: match &item.state {
                     QueueState::Waiting => t("export.queueWaiting"),
-                    QueueState::Running => format!("{}%", (item.progress * 100.0).round() as i32),
+                    // PAM_Edit Video: the percentage and the time left while
+                    // the pictures render; past them, the step it is on -
+                    // mixing the sound, finishing the file - rather than a
+                    // percentage that has nothing left to count.
+                    QueueState::Running if item.stage != t("export.renderingVideo") => {
+                        format!("{}…", item.stage)
+                    }
+                    QueueState::Running => {
+                        let percent = (item.progress * 100.0).round() as i32;
+                        match item.started_at {
+                            Some(started) if item.progress > 0.02 => {
+                                let elapsed = started.elapsed().as_secs_f32();
+                                format!(
+                                    "{percent}% · {}",
+                                    eta(elapsed / item.progress * (1.0 - item.progress))
+                                )
+                            }
+                            _ => format!("{percent}%"),
+                        }
+                    }
                     QueueState::Done => t("export.queueDone"),
                     QueueState::Failed(error) => tf("export.queueFailed", &[error]),
                     QueueState::Cancelled => t("export.queueCancelled"),
@@ -987,6 +1073,7 @@ impl ExportPane {
         ExportData {
             queue: ModelRc::new(VecModel::from(self.queue_rows())),
             queue_busy: self.queue_busy(),
+            queue_waiting: self.queue.iter().any(|item| item.state == QueueState::Waiting),
             gpu_encode: self.gpu_encode,
             gpu_encode_available: !cfg!(any(target_os = "android", target_os = "ios")),
             open: self.open,
@@ -1209,6 +1296,16 @@ fn file_stem(path: &str) -> String {
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_owned())
+}
+
+/// What a render's stage is called on the sheet and in the queue.
+fn stage_name(stage: &str) -> String {
+    match stage {
+        "rendering" => t("export.renderingVideo"),
+        "mixing audio" => t("export.mixingAudio"),
+        "muxing" => t("export.finalisingFile"),
+        other => other.to_owned(),
+    }
 }
 
 /// The sheet's audio bitrates, in kbps.

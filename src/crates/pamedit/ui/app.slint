@@ -24,6 +24,7 @@ import { ContextMenu, MenuItemData, MenuRow } from "primitives/context-menu.slin
 import { ExportData, ExportDialog, ExportPhase, QueueRow } from "dialogs/export.slint";
 import { ModelData, SettingsData, SettingsDialog, SystemFactData } from "dialogs/settings.slint";
 import { ProjectDialog, ProjectSheetData } from "dialogs/project.slint";
+import { RandomDialog, RandomSheetData } from "dialogs/random.slint";
 import { RelinkDialog, RelinkData, MissingMediaItem } from "dialogs/relink.slint";
 import { ConfirmData, ConfirmDialog } from "dialogs/confirm.slint";
 import { CaptionsDialog, CaptionsSheetData } from "dialogs/captions.slint";
@@ -61,7 +62,7 @@ export {
     KeyEditor, KeyMarkData, KeyRowData,
     SelectedClipData, SelectedTransitionData, StageGuideData, StageItemData, TextAlignment, TimelineTabData,
     TimelineTool, TrackData, TrackSize, MenuItemData, MenuRow, ExportData, ExportPhase, QueueRow, ModelData, SettingsData,
-    ChipOption, RecentProjectData, StartData, SystemFactData, ToastData, ProjectSheetData,
+    ChipOption, RecentProjectData, StartData, SystemFactData, ToastData, ProjectSheetData, RandomSheetData,
     CaptionsSheetData, SpeechSheetData,
 }
 
@@ -116,7 +117,7 @@ export component App inherits Window {
         }
     }
     property <bool> sheet-open: root.export.open || root.settings.open
-        || root.project-sheet.open || root.captions.open || root.speech.open
+        || root.project-sheet.open || root.random-sheet.open || root.captions.open || root.speech.open
         || root.start.composing;
     changed sheet-open => {
         if (!root.sheet-open) {
@@ -242,6 +243,8 @@ export component App inherits Window {
     callback export-option(key: string, value: string);
     callback export-queue-remove(index: int);
     callback export-queue-clear();
+    callback export-queue-render();
+    callback export-queue-stop();
     callback export-reveal();
     callback export-again();
 
@@ -288,6 +291,15 @@ export component App inherits Window {
     callback project-custom-fps-edited(fps: float);
     callback project-color-space-changed(index: int);
     callback project-apply();
+
+    /// PAM_Edit Video: the Random sheet, opened from a clip's menu.
+    in property <RandomSheetData> random-sheet;
+    callback random-closed();
+    callback random-toggled(field: int, on: bool);
+    callback random-value-edited(field: int, value: float);
+    callback random-preset(level: int);
+    callback random-scope-changed(scope: int);
+    callback random-apply();
 
     /// The two speech sheets: captions from a clip's sound, and a title's
     /// words - or any words - read aloud. Their option lists come from what
@@ -811,6 +823,8 @@ export component App inherits Window {
         enqueue => { root.export-enqueue(); }
         queue-remove(index) => { root.export-queue-remove(index); }
         queue-clear => { root.export-queue-clear(); }
+        queue-render => { root.export-queue-render(); }
+        queue-stop => { root.export-queue-stop(); }
     }
 
     SettingsDialog {
@@ -878,6 +892,21 @@ export component App inherits Window {
         custom-fps-edited(fps) => { root.project-custom-fps-edited(fps); }
         color-space-changed(index) => { root.project-color-space-changed(index); }
         apply => { root.project-apply(); }
+    }
+
+    RandomDialog {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        data: root.random-sheet;
+
+        closed => { root.random-closed(); }
+        toggled(field, on) => { root.random-toggled(field, on); }
+        value-edited(field, value) => { root.random-value-edited(field, value); }
+        preset(level) => { root.random-preset(level); }
+        scope-changed(scope) => { root.random-scope-changed(scope); }
+        apply => { root.random-apply(); }
     }
 
     RelinkDialog {

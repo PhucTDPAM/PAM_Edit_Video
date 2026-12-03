@@ -40,7 +40,7 @@ use pamedit_core::timeline::{Clip, ClipId, MediaRef, Timeline, Track, TrackKind,
 use pamedit_effects::Catalogue;
 use pamedit_media::audio::{self, AudioClip};
 use pamedit_media::{
-    DecodeOptions, Decoder, EncodeOptions, Encoder, FrameSink, FrameSource, RateMode, VideoCodec,
+    DecodeOptions, Decoder, EncodeOptions, Encoder, FrameSink, RateMode, VideoCodec,
 };
 use pamedit_project::model::{AppliedFilter, ColorSpace, Cutout};
 use pamedit_render::{
@@ -317,7 +317,7 @@ fn unity() -> f64 {
 
 /// Everything a full export needs: the destination, the output format, and
 /// the flattened clip list.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportRequest {
     /// The file to write. Siblings named `.{stem}.pamedit-*` are used as
@@ -999,8 +999,26 @@ pub fn render_on(
     // way the file was made. The mux used to write it directly, and a mux
     // that failed - the disk full, a read error - left a truncated file
     // where the previous export had been (audit 2026-10-09, finding 4).
-    let result = (|| -> Result<(), String> {
-        render_picture(
+    // PAM_Edit Video: the sound is mixed on a thread of its own while the
+    // pictures render - the two read the same files and need nothing of
+    // each other - rather than after them, when a two-hour timeline's mix
+    // was minutes more on top. It stops when the export is cancelled or
+    // the pictures fail.
+    let mix: Vec<AudioClip> = sound.iter().flat_map(|clip| audio_pieces(clip)).collect();
+    let cancel: &AtomicBool = reporter.cancel;
+    let pictures_failed = AtomicBool::new(false);
+    let stop = || cancel.load(Ordering::Relaxed) || pictures_failed.load(Ordering::Relaxed);
+    let kbps = request.audio_kbps.max(32) as usize * 1000;
+    let result = std::thread::scope(|scope| -> Result<(), String> {
+        let mixer = (!mix.is_empty()).then(|| {
+            std::thread::Builder::new()
+                .name("export-mix".to_owned())
+                .spawn_scoped(scope, || {
+                    audio::mix_to_file_until(&mix, timeline_end, &mixed, kbps, &stop)
+                        .map_err(|error| error.to_string())
+                })
+        });
+        let drawn = render_picture(
             request,
             compositor,
             rate,
@@ -1009,25 +1027,39 @@ pub fn render_on(
             transitions,
             &silent,
             &mut reporter,
-        )?;
+        );
+        if drawn.is_err() {
+            pictures_failed.store(true, Ordering::Relaxed);
+        }
+        let mixed_sound = match mixer {
+            None => None,
+            Some(Ok(handle)) => {
+                if drawn.is_ok() {
+                    reporter.emit(total_frames, total_frames, "mixing audio");
+                }
+                Some(
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err("the audio mix stopped unexpectedly".to_owned())),
+                )
+            }
+            Some(Err(error)) => Some(Err(format!("could not start the audio mix: {error}"))),
+        };
+        drawn?;
+        reporter.cancelled()?;
 
-        let finished = if sound.is_empty() {
-            &silent
-        } else {
-            reporter.cancelled()?;
-            reporter.emit(0, total_frames, "mixing audio");
-            let mix: Vec<AudioClip> = sound.iter().flat_map(|clip| audio_pieces(clip)).collect();
-            audio::mix_to_file_at(&mix, timeline_end, &mixed, request.audio_kbps.max(32) as usize * 1000)
-                .map_err(|error| error.to_string())?;
-
-            reporter.cancelled()?;
-            reporter.emit(total_frames, total_frames, "muxing");
-            audio::mux(&silent, &mixed, &muxed).map_err(|error| error.to_string())?;
-            &muxed
+        let finished = match mixed_sound {
+            None => &silent,
+            Some(mixed_sound) => {
+                mixed_sound?;
+                reporter.emit(total_frames, total_frames, "muxing");
+                audio::mux(&silent, &mixed, &muxed).map_err(|error| error.to_string())?;
+                &muxed
+            }
         };
         std::fs::rename(finished, &output)
             .map_err(|error| format!("could not write {}: {error}", output.display()))
-    })();
+    });
 
     let _ = std::fs::remove_file(&silent);
     let _ = std::fs::remove_file(&mixed);
@@ -1345,21 +1377,7 @@ fn render_picture(
             request.width, request.height, adapter.name
         ));
     }
-    let BuiltTimeline {
-        timeline,
-        stills,
-        decode_sizes,
-        tracks,
-        treatments,
-        transitions,
-        geometry,
-        shapes,
-        ranges,
-        chains,
-        reveal_maps,
-        cutouts,
-        highlight: _,
-    } = build_timeline(request, rate, visible, transitions);
+    let built = build_timeline(request, rate, visible, transitions);
 
     let options = EncodeOptions {
         crf: request.crf,
@@ -1378,19 +1396,141 @@ fn render_picture(
     let signal = output_of(request.color_space);
     let hdr = request.hdr && signal != Signal::Sdr;
     compositor.deliver_hdr(hdr);
-    let mut encoder = if hdr {
-        Encoder::create_hdr(
-            destination,
-            request.width,
-            request.height,
+
+    // PAM_Edit Video: the encoder runs on a thread of its own, fed through a
+    // short queue, so the next frames are decoded and drawn while the GPU's
+    // encoder works on the last ones rather than each waiting on the other.
+    // It is opened on that thread, which is the one that uses it.
+    // PAM_Edit Video: where NVENC does the encoding on the card the video
+    // decodes on, a picture that needs nothing done to it goes from the
+    // decoder to the encoder without leaving the GPU.
+    let native = !hdr
+        && request.gpu_encode
+        && request.color_range == pamedit_media::ColorRange::Limited
+        && Encoder::takes_native(request.codec, request.gpu_encode);
+    let (frames, queue) = std::sync::mpsc::sync_channel::<Outgoing>(ENCODE_QUEUE);
+    let abandon = std::sync::atomic::AtomicBool::new(false);
+    let (width, height) = (request.width, request.height);
+    std::thread::scope(|scope| {
+        let writer = std::thread::Builder::new()
+            .name("export-encode".to_owned())
+            .spawn_scoped(scope, || -> Result<(), String> {
+                let mut encoder = if hdr {
+                    Encoder::create_hdr(destination, width, height, rate, &options, signal)
+                } else if native {
+                    Encoder::create_native(destination, width, height, rate, &options)
+                } else {
+                    Encoder::create(destination, width, height, rate, &options)
+                }
+                .map_err(|error| error.to_string())?;
+                // PAM_Edit Video: see `audio::mux` - no second pass over the
+                // file to move its index.
+                encoder.skip_faststart();
+                let mut busy = std::time::Duration::ZERO;
+                for item in queue {
+                    let writing = std::time::Instant::now();
+                    match item {
+                        Outgoing::Frame(frame) => encoder.write_frame(&frame),
+                        Outgoing::Native(picture) => encoder.write_native(&picture),
+                    }
+                    .map_err(|error| error.to_string())?;
+                    busy += writing.elapsed();
+                }
+                log::info!(
+                    "export: {} spent {:.1}s converting and encoding",
+                    encoder.encoder_name(),
+                    busy.as_secs_f64()
+                );
+                // A cancelled or failed export leaves no file to finish.
+                if abandon.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(());
+                }
+                encoder.finish().map_err(|error| error.to_string())
+            })
+            .map_err(|error| format!("could not start the encoder: {error}"))?;
+        let drawn = draw_frames(
+            request,
+            &mut compositor,
             rate,
-            &options,
-            signal,
-        )
-    } else {
-        Encoder::create(destination, request.width, request.height, rate, &options)
+            total_frames,
+            hdr,
+            native,
+            &built,
+            &frames,
+            reporter,
+        );
+        if drawn.is_err() {
+            abandon.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        drop(frames);
+        let written = writer
+            .join()
+            .unwrap_or_else(|_| Err("the encoder stopped unexpectedly".to_owned()));
+        match (drawn, written) {
+            // The queue closed under the drawing because the encoder had
+            // failed: its reason is the one to tell.
+            (Err(DrawStop::EncoderGone), Err(error)) => Err(error),
+            (Err(DrawStop::EncoderGone), Ok(())) => {
+                Err("the encoder stopped unexpectedly".to_owned())
+            }
+            (Err(DrawStop::Failed(error)), _) => Err(error),
+            (Ok(()), written) => written,
+        }
+    })
+}
+
+/// PAM_Edit Video: what goes to the encoder's thread: a drawn frame, or a
+/// decoder's surface still on the GPU.
+enum Outgoing {
+    Frame(Frame),
+    Native(pamedit_media::NativePicture),
+}
+
+/// PAM_Edit Video: frames drawn ahead of the encoder, at most. Enough to
+/// ride out a slow frame on either side; each is one picture in memory.
+const ENCODE_QUEUE: usize = 6;
+
+/// Why the drawing stopped before the last frame.
+enum DrawStop {
+    /// The encoder's thread is gone, and has its own reason.
+    EncoderGone,
+    Failed(String),
+}
+
+impl From<String> for DrawStop {
+    fn from(error: String) -> Self {
+        DrawStop::Failed(error)
     }
-    .map_err(|error| error.to_string())?;
+}
+
+/// Decodes and composites every frame, handing each to the encoder's queue.
+#[allow(clippy::too_many_arguments)]
+fn draw_frames(
+    request: &ExportRequest,
+    compositor: &mut WgpuCompositor,
+    rate: FrameRate,
+    total_frames: i64,
+    hdr: bool,
+    native: bool,
+    built: &BuiltTimeline,
+    frames: &std::sync::mpsc::SyncSender<Outgoing>,
+    reporter: &mut Reporter<'_>,
+) -> Result<(), DrawStop> {
+    let BuiltTimeline {
+        timeline,
+        stills,
+        decode_sizes,
+        tracks,
+        treatments,
+        transitions,
+        geometry,
+        shapes,
+        ranges,
+        chains,
+        reveal_maps,
+        cutouts,
+        highlight: _,
+    } = built;
 
     // How many devices have died under this export so far; see `recovered`.
     let mut losses = 0;
@@ -1402,7 +1542,66 @@ fn render_picture(
     // opened at `output rate / clip speed`, so pulling exactly one frame per
     // output frame keeps each of them in step with the plan's source times
     // without any seeking - including retimed clips.
-    let mut decoders: HashMap<ClipId, Decoder> = HashMap::new();
+    //
+    // PAM_Edit Video: each decoder runs on a thread of its own a few frames
+    // ahead (see `AheadDecoder`), and is opened `OPEN_AHEAD` frames before
+    // its clip comes on, so neither the decoding nor the opening and seeking
+    // holds up the drawing.
+    let mut decoders: HashMap<ClipId, AheadDecoder> = HashMap::new();
+    // How a clip's decoder is opened: at the source's fitted size, so the
+    // compositor places the picture rather than it being stretched.
+    let options_for = |clip: ClipId, speed: Rational, source_time: Rational| {
+        let (decode_width, decode_height) = decode_sizes
+            .get(&clip)
+            .copied()
+            .unwrap_or((request.width, request.height));
+        // A retimed clip advances the source by `speed / fps` seconds per
+        // output frame, so the decoder must emit frames exactly that far
+        // apart: a rate of `fps / speed`. (At 2x, 300 output frames cover
+        // 20s of source - the decoder emits 15 frames per source second.)
+        let decode_rate = if speed == Rational::ONE {
+            rate
+        } else {
+            FrameRate::new(rate.fps() / speed)
+        };
+        // Deep - an HDR clip in its own signal, converted on the GPU -
+        // unless a cutout has to cut it in eight bits; the decoder keeps
+        // eight bits for a chain itself.
+        let options = DecodeOptions::default()
+            .starting_at(source_time)
+            .scaled_to(decode_width, decode_height)
+            .at_rate(decode_rate)
+            .in_range(ranges.get(&clip).copied())
+            .deep(!cutouts.contains_key(&clip))
+            .native(native && !cutouts.contains_key(&clip));
+        // PAM_Edit Video: a picture stays on the card only if it was decoded
+        // there, which the preference no longer does for 8-bit H.264.
+        let options = if native && !cutouts.contains_key(&clip) {
+            options.accelerated(pamedit_media::HwDevice::D3d11va)
+        } else {
+            options
+        };
+        // A still is a one-frame stream. Without looping it would
+        // contribute a single frame and then disappear.
+        if stills.contains(&clip) {
+            options.repeating().starting_at(Rational::ZERO)
+        } else {
+            options
+        }
+    };
+    let mut timing = Timing::default();
+    let began = std::time::Instant::now();
+    // The clips on the frame `OPEN_AHEAD` - 1 ahead: a clip already on there
+    // when the loop starts is opened when it is first drawn, as before.
+    let mut ahead_before: std::collections::HashSet<ClipId> = if OPEN_AHEAD - 1 < total_frames {
+        plan_frame(&timeline, rate.time_of_frame(OPEN_AHEAD - 1))
+            .layers
+            .iter()
+            .map(|layer| layer.clip)
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
     // A clip whose speed changes, or runs backwards, cannot be followed by a
     // paced decoder: each of its frames is sought by its own source time,
     // through a pool that keeps the reader rolling where it can.
@@ -1414,7 +1613,27 @@ fn render_picture(
         let time = rate.time_of_frame(index);
         let plan = plan_frame(&timeline, time);
 
+        // A clip that first comes on `OPEN_AHEAD` frames from now - there,
+        // and not the frame before - gets its decoder now, at the source
+        // time its first frame will be wanted at.
+        let mut ahead_now = std::collections::HashSet::new();
+        if index + OPEN_AHEAD < total_frames {
+            let ahead = plan_frame(&timeline, rate.time_of_frame(index + OPEN_AHEAD));
+            for layer in &ahead.layers {
+                ahead_now.insert(layer.clip);
+                if layer.paced && !ahead_before.contains(&layer.clip) {
+                    decoders.entry(layer.clip).or_insert_with(|| {
+                        AheadDecoder::open(
+                            layer.media.clone(),
+                            options_for(layer.clip, layer.speed, layer.source_time),
+                        )
+                    });
+                }
+            }
+        }
+
         let mut layers: Vec<PlannedLayer> = Vec::with_capacity(plan.layers.len());
+        let mut on_gpu: Option<pamedit_media::NativePicture> = None;
         for layer in &plan.layers {
             if !layer.paced {
                 let (decode_width, decode_height) = decode_sizes
@@ -1456,54 +1675,58 @@ fn render_picture(
                 ));
                 continue;
             }
-            let decoder = match decoders.entry(layer.clip) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    // Aspect-correct: decode at the source's fitted size and
-                    // let the compositor place it, rather than stretching to
-                    // the frame and losing the picture's shape.
-                    let (decode_width, decode_height) = decode_sizes
-                        .get(&layer.clip)
-                        .copied()
-                        .unwrap_or((request.width, request.height));
-
-                    // A retimed clip advances the source by `speed / fps`
-                    // seconds per output frame, so the decoder must emit
-                    // frames exactly that far apart: a rate of `fps / speed`.
-                    // (At 2x, 300 output frames cover 20s of source - the
-                    // decoder emits 15 frames per source second, not 60.)
-                    let decode_rate = if layer.speed == Rational::ONE {
-                        rate
-                    } else {
-                        FrameRate::new(rate.fps() / layer.speed)
-                    };
-
-                    // Deep - an HDR clip in its own signal, converted on
-                    // the GPU - unless a cutout has to cut it in eight bits;
-                    // the decoder keeps eight bits for a chain itself.
-                    let mut options = DecodeOptions::default()
-                        .starting_at(layer.source_time)
-                        .scaled_to(decode_width, decode_height)
-                        .at_rate(decode_rate)
-                        .in_range(ranges.get(&layer.clip).copied())
-                        .deep(!cutouts.contains_key(&layer.clip));
-
-                    // A still is a one-frame stream. Without looping it would
-                    // contribute a single frame and then disappear.
-                    if stills.contains(&layer.clip) {
-                        options = options.repeating().starting_at(Rational::ZERO);
-                    }
-
-                    entry.insert(
-                        Decoder::open(&layer.media, &options).map_err(|error| error.to_string())?,
-                    )
-                }
-            };
+            let decoder = decoders.entry(layer.clip).or_insert_with(|| {
+                AheadDecoder::open(
+                    layer.media.clone(),
+                    options_for(layer.clip, layer.speed, layer.source_time),
+                )
+            });
 
             // A source that has run out contributes nothing rather than
             // aborting the export - a clip trimmed past its media's end is a
             // mistake in the edit, not a failure of the renderer.
-            if let Some(frame) = decoder.next_frame().map_err(|error| error.to_string())? {
+            let waited = std::time::Instant::now();
+            let next = decoder.next_frame()?;
+            timing.decode += waited.elapsed();
+            let next = match next {
+                Some(pamedit_media::Picture::Frame(frame)) => Some(frame),
+                Some(pamedit_media::Picture::Native(picture)) => {
+                    // PAM_Edit Video: the only picture on the frame, and one
+                    // that would be drawn unchanged, goes to the encoder as
+                    // the decoder left it; anything else is copied back for
+                    // the compositor.
+                    let whole = plan.layers.len() == 1
+                        && picture.width() == request.width
+                        && picture.height() == request.height
+                        && plain(
+                            &FramePlan {
+                                time,
+                                width: request.width,
+                                height: request.height,
+                                layers: vec![filled(
+                                    layer,
+                                    std::sync::Arc::new(placeholder()),
+                                    tracks.get(&layer.clip).copied().unwrap_or(0),
+                                    passes_at(&chains, &reveal_maps, &timeline, layer.clip, time),
+                                    geometry.get(&layer.clip),
+                                    shapes_at(&shapes, layer, time, rate),
+                                )],
+                                treatments: Vec::new(),
+                                output: output_of(request.color_space),
+                            },
+                            treatments,
+                            transitions,
+                            stills,
+                        );
+                    if whole {
+                        on_gpu = Some(picture);
+                        continue;
+                    }
+                    Some(picture.to_frame().map_err(|error| error.to_string())?)
+                }
+                None => None,
+            };
+            if let Some(frame) = next {
                 // The cutout, on the decoded picture before it is placed:
                 // the same frame both compositors then draw.
                 let frame = match cutouts
@@ -1524,6 +1747,26 @@ fn render_picture(
             }
         }
 
+        if let Some(picture) = on_gpu {
+            timing.passed += 1;
+            timing.native += 1;
+            let sending = std::time::Instant::now();
+            frames
+                .send(Outgoing::Native(picture))
+                .map_err(|_| DrawStop::EncoderGone)?;
+            timing.encoder_full += sending.elapsed();
+            let live: Vec<ClipId> = plan.layers.iter().map(|layer| layer.clip).collect();
+            decoders.retain(|clip, _| live.contains(clip) || ahead_now.contains(clip));
+            ahead_before = ahead_now;
+            if progress_due(index, said.elapsed()) {
+                reporter.emit(index, total_frames, "rendering");
+                said = std::time::Instant::now();
+            }
+            if index > 0 && index % 1200 == 0 {
+                timing.report(index, began.elapsed());
+            }
+            continue;
+        }
         let frame_plan = FramePlan {
             time,
             width: request.width,
@@ -1535,12 +1778,39 @@ fn render_picture(
         // The plan is kept for a second drawing: a frame drawn on a device
         // that died under it is black, and is drawn again on the device
         // that takes over. The copy is cheap - the pictures are shared.
+        // PAM_Edit Video: a frame that is one picture, the frame's own size,
+        // placed whole and untouched, is already the frame: it goes to the
+        // encoder as it is, without the trip up to the GPU and back.
+        let frame_plan = match passthrough(frame_plan, treatments, transitions, stills) {
+            Ok(frame) => {
+                timing.passed += 1;
+                let sending = std::time::Instant::now();
+                frames
+                    .send(Outgoing::Frame(frame))
+                    .map_err(|_| DrawStop::EncoderGone)?;
+                timing.encoder_full += sending.elapsed();
+                let live: Vec<ClipId> = plan.layers.iter().map(|layer| layer.clip).collect();
+                decoders.retain(|clip, _| live.contains(clip) || ahead_now.contains(clip));
+                ahead_before = ahead_now;
+                if progress_due(index, said.elapsed()) {
+                    reporter.emit(index, total_frames, "rendering");
+                    said = std::time::Instant::now();
+                }
+                if index > 0 && index % 1200 == 0 {
+                    timing.report(index, began.elapsed());
+                }
+                continue;
+            }
+            Err(plan) => plan,
+        };
+        let drawing = std::time::Instant::now();
         let mut composed = composite_treated(
-            &mut compositor,
+            &mut *compositor,
             frame_plan.clone(),
-            &treatments,
-            &transitions,
+            treatments,
+            transitions,
         );
+        timing.draw += drawing.elapsed();
         while compositor.lost() {
             losses += 1;
             let adapter = compositor.adapter_info();
@@ -1550,30 +1820,205 @@ fn render_picture(
                 adapter.name,
                 time.as_f64(),
             );
-            compositor = recovered(losses, hdr)?;
+            *compositor = recovered(losses, hdr)?;
             composed = composite_treated(
-                &mut compositor,
+                &mut *compositor,
                 frame_plan.clone(),
-                &treatments,
-                &transitions,
+                treatments,
+                transitions,
             );
         }
-        encoder
-            .write_frame(&composed)
-            .map_err(|error| error.to_string())?;
+        let sending = std::time::Instant::now();
+        frames
+            .send(Outgoing::Frame(composed))
+            .map_err(|_| DrawStop::EncoderGone)?;
+        timing.encoder_full += sending.elapsed();
 
         // Retire decoders whose clip has finished, so a long timeline does not
-        // hold an ffmpeg process open for every clip it has ever passed.
+        // hold an ffmpeg process open for every clip it has ever passed; the
+        // ones opened ahead stay.
         let live: Vec<ClipId> = plan.layers.iter().map(|layer| layer.clip).collect();
-        decoders.retain(|clip, _| live.contains(clip));
+        decoders.retain(|clip, _| live.contains(clip) || ahead_now.contains(clip));
+        ahead_before = ahead_now;
 
         if progress_due(index, said.elapsed()) {
             reporter.emit(index, total_frames, "rendering");
             said = std::time::Instant::now();
         }
+        if index > 0 && index % 1200 == 0 {
+            timing.report(index, began.elapsed());
+        }
+    }
+    timing.report(total_frames, began.elapsed());
+    Ok(())
+}
+
+/// PAM_Edit Video: the frame `plan` draws, when drawing it would change
+/// nothing - one opaque, eight-bit SDR video picture at the frame's own
+/// size, uncropped, unflipped, unmoved, at full opacity, with no effect,
+/// mask, fade, transition or adjustment layer over it - or the plan back
+/// for the compositor.
+fn passthrough(
+    mut plan: FramePlan,
+    treatments: &[Treatment],
+    transitions: &[TransitionSpan],
+    stills: &std::collections::HashSet<ClipId>,
+) -> Result<Frame, FramePlan> {
+    let plain = plain(&plan, treatments, transitions, stills)
+        && plan.layers.first().is_some_and(|layer| {
+            layer.source.as_ref().is_some_and(|frame| {
+                    frame.width() == plan.width
+                        && frame.height() == plan.height
+                        && frame.depth() == pamedit_core::frame::Depth::Eight
+                        && frame.signal() == Signal::Sdr
+                        // Drawn over black, a see-through pixel would darken.
+                        && frame.pixels().iter().skip(3).step_by(4).all(|&alpha| alpha == 255)
+            })
+        });
+    if !plain {
+        return Err(plan);
+    }
+    let source = plan.layers[0].source.take().expect("checked above");
+    Ok(std::sync::Arc::try_unwrap(source).unwrap_or_else(|shared| (*shared).clone()))
+}
+
+/// PAM_Edit Video: whether `plan` is one SDR layer the compositor would
+/// draw unchanged - uncropped, unflipped, unmoved, at full opacity, with
+/// no effect, mask, fade, transition or adjustment layer over it - its
+/// picture aside.
+fn plain(
+    plan: &FramePlan,
+    treatments: &[Treatment],
+    transitions: &[TransitionSpan],
+    stills: &std::collections::HashSet<ClipId>,
+) -> bool {
+    let time = plan.time;
+    plan.output == Signal::Sdr
+        && plan.layers.len() == 1
+        && !treatments.iter().any(|treatment| treatment.covers(time))
+        && !transitions.iter().any(|span| span.covers(time))
+        && plan.layers.first().is_some_and(|layer| {
+            !stills.contains(&layer.clip)
+                && layer.crop == pamedit_render::Crop::NONE
+                && !layer.flip_h
+                && !layer.flip_v
+                && layer.transform == pamedit_core::timeline::Transform::IDENTITY
+                && layer.effects.is_empty()
+                && layer.mask.is_none()
+                && layer.transitions.is_empty()
+                && layer.blend == pamedit_core::timeline::Blend::Normal
+                && layer.opacity >= 1.0
+        })
+}
+
+/// PAM_Edit Video: a stand-in picture, for asking [`plain`] about a layer
+/// whose picture is still on the GPU.
+fn placeholder() -> Frame {
+    Frame::from_rgba(1, 1, vec![0, 0, 0, 255]).expect("one pixel")
+}
+
+/// PAM_Edit Video: frames ahead a clip's decoder is opened.
+const OPEN_AHEAD: i64 = 12;
+
+/// PAM_Edit Video: frames a decoder's thread may decode ahead of the export.
+const DECODE_AHEAD: usize = 6;
+
+/// PAM_Edit Video: where an export's time went, for the log - what the
+/// drawing loop waited on: decoded frames, the compositor, and room in the
+/// encoder's queue. Whichever is largest is what holds the export back.
+#[derive(Default)]
+struct Timing {
+    decode: std::time::Duration,
+    draw: std::time::Duration,
+    encoder_full: std::time::Duration,
+    /// Frames that went to the encoder without the compositor.
+    passed: i64,
+    /// Of those, the ones that never left the GPU.
+    native: i64,
+}
+
+impl Timing {
+    fn report(&self, frames: i64, total: std::time::Duration) {
+        let seconds = total.as_secs_f64().max(1e-6);
+        log::info!(
+            "export: {frames} frames in {seconds:.1}s ({:.1} fps); waited on decoding {:.1}s, \
+             drawing {:.1}s, the encoder {:.1}s; {} frames passed straight through, \
+             {} of them on the GPU",
+            frames as f64 / seconds,
+            self.decode.as_secs_f64(),
+            self.draw.as_secs_f64(),
+            self.encoder_full.as_secs_f64(),
+            self.passed,
+            self.native,
+        );
+    }
+}
+
+/// PAM_Edit Video: a clip's decoder on a thread of its own, decoding up to
+/// `DECODE_AHEAD` frames before they are asked for. It is opened on that
+/// thread, which is the one that uses it, and stops when it is dropped.
+struct AheadDecoder {
+    frames: std::sync::mpsc::Receiver<Result<Option<pamedit_media::Picture>, String>>,
+    ended: bool,
+}
+
+impl AheadDecoder {
+    fn open(path: std::path::PathBuf, options: DecodeOptions) -> Self {
+        let (sender, frames) = std::sync::mpsc::sync_channel(DECODE_AHEAD);
+        let spawned = std::thread::Builder::new()
+            .name("export-decode".to_owned())
+            .spawn(move || {
+                let mut decoder = match Decoder::open(&path, &options) {
+                    Ok(decoder) => decoder,
+                    Err(error) => {
+                        let _ = sender.send(Err(error.to_string()));
+                        return;
+                    }
+                };
+                loop {
+                    let next = decoder.next_picture().map_err(|error| error.to_string());
+                    let last = !matches!(next, Ok(Some(_)));
+                    // A send that fails is the export done with this clip.
+                    if sender.send(next).is_err() || last {
+                        return;
+                    }
+                }
+            });
+        if let Err(error) = spawned {
+            let (sender, frames) = std::sync::mpsc::sync_channel(1);
+            let _ = sender.send(Err(format!("could not start a decoder: {error}")));
+            return Self {
+                frames,
+                ended: false,
+            };
+        }
+        Self {
+            frames,
+            ended: false,
+        }
     }
 
-    encoder.finish().map_err(|error| error.to_string())
+    /// The next frame, None once the source has run out.
+    fn next_frame(&mut self) -> Result<Option<pamedit_media::Picture>, String> {
+        if self.ended {
+            return Ok(None);
+        }
+        match self.frames.recv() {
+            Ok(Ok(Some(frame))) => Ok(Some(frame)),
+            Ok(Ok(None)) => {
+                self.ended = true;
+                Ok(None)
+            }
+            Ok(Err(error)) => {
+                self.ended = true;
+                Err(error)
+            }
+            Err(_) => {
+                self.ended = true;
+                Err("a decoder stopped unexpectedly".to_owned())
+            }
+        }
+    }
 }
 
 /// How many frames apart an export says how far it has got, at most.

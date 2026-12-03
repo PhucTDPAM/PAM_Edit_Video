@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 PAM_Edit Video contributors
+
+import { I18n } from "../i18n.slint";
+import { Theme } from "../theme/theme.slint";
+import { Glyph } from "../icons.slint";
+import { Button, DialogRow, DialogSection, Modal } from "../primitives/modal.slint";
+import { NumberField } from "../primitives/number-field.slint";
+import { SegmentedControl } from "../primitives/segmented-control.slint";
+
+// PAM_Edit Video: the Random sheet, from a clip's menu. Each property is a
+// group with its own switch; a group that is off folds away. The strengths
+// fill the ranges in; any range typed by hand makes it Custom.
+
+export struct RandomSheetData {
+    open: bool,
+    speed: bool,
+    speed-min: float,
+    speed-max: float,
+    zoom: bool,
+    zoom-min: float,
+    zoom-max: float,
+    offset: bool,
+    flip: bool,
+    flip-chance: float,
+    rotate: bool,
+    rotate-max: float,
+    /// 0 the clips in hand, 1 every clip on the timeline.
+    scope: int,
+    /// 0 light, 1 medium, 2 strong, 3 custom.
+    preset: int,
+    /// How many clips an Apply would change.
+    count: int,
+}
+
+export component RandomDialog inherits Modal {
+    in property <RandomSheetData> data;
+
+    callback toggled(field: int, on: bool);
+    callback value-edited(field: int, value: float);
+    callback preset(level: int);
+    callback scope-changed(scope: int);
+    callback apply();
+
+    open: root.data.open;
+    title: I18n.t("random.title");
+    glyph: Glyph.sparkle;
+    surface-width: 460px;
+
+    VerticalLayout {
+        DialogSection {
+            first: true;
+            title: I18n.t("random.strength");
+
+            SegmentedControl {
+                options: [I18n.t("random.light"), I18n.t("random.medium"),
+                    I18n.t("random.strong"), I18n.t("common.custom")];
+                current: root.data.preset;
+                changed(index) => {
+                    if (index < 3) {
+                        root.preset(index);
+                    }
+                }
+            }
+        }
+
+        DialogSection {
+            title: I18n.t("random.speed");
+            switchable: true;
+            on: root.data.speed;
+            open: root.data.speed;
+            switched(on) => { root.toggled(0, on); }
+
+            DialogRow {
+                label: I18n.t("random.range");
+                NumberField {
+                    value: root.data.speed-min;
+                    minimum: 0.1;
+                    maximum: 4;
+                    step: 0.01;
+                    precision: 2;
+                    unit: "x";
+                    changed(value) => { root.value-edited(0, value); }
+                }
+                Text {
+                    text: "–";
+                    color: Theme.fg-dim;
+                    vertical-alignment: center;
+                }
+                NumberField {
+                    value: root.data.speed-max;
+                    minimum: 0.1;
+                    maximum: 4;
+                    step: 0.01;
+                    precision: 2;
+                    unit: "x";
+                    changed(value) => { root.value-edited(1, value); }
+                }
+            }
+        }
+
+        DialogSection {
+            title: I18n.t("random.zoom");
+            switchable: true;
+            on: root.data.zoom;
+            open: root.data.zoom;
+            switched(on) => { root.toggled(1, on); }
+
+            DialogRow {
+                label: I18n.t("random.range");
+                NumberField {
+                    value: root.data.zoom-min;
+                    minimum: 50;
+                    maximum: 300;
+                    step: 1;
+                    unit: "%";
+                    changed(value) => { root.value-edited(2, value); }
+                }
+                Text {
+                    text: "–";
+                    color: Theme.fg-dim;
+                    vertical-alignment: center;
+                }
+                NumberField {
+                    value: root.data.zoom-max;
+                    minimum: 50;
+                    maximum: 300;
+                    step: 1;
+                    unit: "%";
+                    changed(value) => { root.value-edited(3, value); }
+                }
+            }
+        }
+
+        DialogSection {
+            title: I18n.t("random.offset");
+            switchable: true;
+            on: root.data.offset;
+            open: root.data.offset;
+            switched(on) => { root.toggled(2, on); }
+
+            Text {
+                text: I18n.t("random.offsetNote");
+                color: Theme.fg-dim;
+                font-size: Theme.fs-sm;
+                wrap: word-wrap;
+            }
+        }
+
+        DialogSection {
+            title: I18n.t("random.flip");
+            switchable: true;
+            on: root.data.flip;
+            open: root.data.flip;
+            switched(on) => { root.toggled(3, on); }
+
+            DialogRow {
+                label: I18n.t("random.flipChance");
+                NumberField {
+                    value: root.data.flip-chance;
+                    minimum: 0;
+                    maximum: 100;
+                    step: 5;
+                    unit: "%";
+                    changed(value) => { root.value-edited(4, value); }
+                }
+            }
+        }
+
+        DialogSection {
+            title: I18n.t("random.rotate");
+            switchable: true;
+            on: root.data.rotate;
+            open: root.data.rotate;
+            switched(on) => { root.toggled(4, on); }
+
+            DialogRow {
+                label: I18n.t("random.rotateMax");
+                NumberField {
+                    value: root.data.rotate-max;
+                    minimum: 0;
+                    maximum: 45;
+                    step: 0.5;
+                    precision: 1;
+                    unit: "°";
+                    changed(value) => { root.value-edited(5, value); }
+                }
+            }
+        }
+
+        DialogSection {
+            title: I18n.t("random.scope");
+            choices: [I18n.t("random.scopeSelected"), I18n.t("random.scopeAll")];
+            choice: root.data.scope;
+            chose(index) => { root.scope-changed(index); }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Theme.line;
+        }
+
+        VerticalLayout {
+            padding: 14px;
+
+            Button {
+                block: true;
+                primary: true;
+                large: true;
+                glyph: Glyph.sparkle;
+                label: I18n.t1("random.apply", root.data.count);
+                enabled: root.data.count > 0 && (root.data.speed || root.data.zoom
+                    || root.data.offset || root.data.flip || root.data.rotate);
+                clicked => { root.apply(); }
+            }
+        }
+    }
+}

@@ -87,6 +87,7 @@ use panes::export::ExportMsg;
 use panes::media_bin::MediaMsg;
 use panes::monitor::MonitorMsg;
 use panes::project::ProjectMsg;
+use panes::random::RandomMsg;
 use panes::relink::RelinkMsg;
 use panes::settings::SettingsMsg;
 use panes::speech::SpeechMsg;
@@ -1373,6 +1374,26 @@ fn start(project: Option<std::path::PathBuf>, smoke: bool) -> Result<(), slint::
         state.handle(Msg::Project(ProjectMsg::Apply));
     }));
 
+    // ── PAM_Edit Video: the Random sheet ──
+    app.on_random_closed(on_window!(|state| {
+        state.handle(Msg::Random(RandomMsg::Close));
+    }));
+    app.on_random_toggled(on_window!(|state, field: i32, on: bool| {
+        state.handle(Msg::Random(RandomMsg::Toggled(field, on)));
+    }));
+    app.on_random_value_edited(on_window!(|state, field: i32, value: f32| {
+        state.handle(Msg::Random(RandomMsg::ValueEdited(field, value)));
+    }));
+    app.on_random_preset(on_window!(|state, level: i32| {
+        state.handle(Msg::Random(RandomMsg::Preset(level)));
+    }));
+    app.on_random_scope_changed(on_window!(|state, scope: i32| {
+        state.handle(Msg::Random(RandomMsg::ScopeChanged(scope)));
+    }));
+    app.on_random_apply(on_window!(|state| {
+        state.handle(Msg::Random(RandomMsg::Apply));
+    }));
+
     app.on_confirm_accepted(on_window!(|state| {
         state.confirm_accepted();
     }));
@@ -1603,6 +1624,12 @@ fn start(project: Option<std::path::PathBuf>, smoke: bool) -> Result<(), slint::
     }));
     app.on_export_queue_clear(on_window!(|state| {
         state.handle(Msg::Export(ExportMsg::QueueClearFinished));
+    }));
+    app.on_export_queue_render(on_window!(|state| {
+        state.handle(Msg::Export(ExportMsg::QueueRender));
+    }));
+    app.on_export_queue_stop(on_window!(|state| {
+        state.handle(Msg::Export(ExportMsg::QueueStop));
     }));
 
     // ── settings ──

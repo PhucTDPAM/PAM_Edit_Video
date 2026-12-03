@@ -50,7 +50,7 @@
 
 use std::collections::HashMap;
 use std::ptr;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, Once};
 
 use ffmpeg_the_third as ffmpeg;
@@ -201,12 +201,193 @@ pub fn hardware_wins(device: HwDevice, codec: ffmpeg::codec::Id, format: Pixel) 
     if device == HwDevice::MediaCodec {
         return true;
     }
+    // PAM_Edit Video: a desktop card's decoder outruns the CPU on H.264
+    // only where a reader stays open and reads on - an export, a filmstrip
+    // - and those ask for the card by name. Opening a decoder on it costs
+    // about 400 ms, which a thumbnail or a preview jump pays in full, so
+    // the preference keeps 8-bit H.264 on the CPU as upstream does.
     // SAFETY: a descriptor points into libavutil's static table, and every
     // pixel format has at least one component.
     let deep = format
         .descriptor()
         .is_some_and(|descriptor| unsafe { (*descriptor.as_ptr()).comp[0].depth } > 8);
     codec != ffmpeg::codec::Id::H264 || deep
+}
+
+/// PAM_Edit Video: the D3D11 device was made on an NVIDIA or AMD card.
+static DISCRETE: AtomicBool = AtomicBool::new(false);
+
+/// PAM_Edit Video: the D3D11 device was made on an NVIDIA card, whose
+/// encoder takes the decoder's surfaces as they are.
+static NVIDIA: AtomicBool = AtomicBool::new(false);
+
+/// PAM_Edit Video: whether video decodes on an NVIDIA card, making the
+/// device first if nothing has yet.
+pub fn on_nvidia_card() -> bool {
+    on_discrete_card() && NVIDIA.load(Ordering::Relaxed)
+}
+
+/// PAM_Edit Video: a pool of D3D11 NV12 surfaces on the decoders' device,
+/// for an encoder that takes its pictures in the GPU's memory: the frames
+/// it is handed in system memory are copied up into it.
+pub(crate) struct HwFrames(pub(crate) *mut sys::AVBufferRef);
+
+// SAFETY: a counted reference to libavutil's frames context, which locks
+// the device itself; it is only ever used by the encoder that holds it.
+unsafe impl Send for HwFrames {}
+
+impl Drop for HwFrames {
+    fn drop(&mut self) {
+        // SAFETY: our own reference, released once.
+        unsafe { sys::av_buffer_unref(&mut self.0) };
+    }
+}
+
+/// PAM_Edit Video: NV12 surfaces of `width` by `height` on the D3D11
+/// device every decoder uses, or `None` where there is no such device.
+pub(crate) fn d3d11_frames(width: u32, height: u32) -> Option<HwFrames> {
+    let device = device(HwDevice::D3d11va)?;
+    // SAFETY: a fresh frames context on a live device, filled in and
+    // initialised here; on any failure the reference is released.
+    unsafe {
+        let mut frames = sys::av_hwframe_ctx_alloc(device.context);
+        if frames.is_null() {
+            return None;
+        }
+        let context = (*frames).data.cast::<sys::AVHWFramesContext>();
+        (*context).format = sys::AVPixelFormat::D3D11;
+        (*context).sw_format = sys::AVPixelFormat::NV12;
+        (*context).width = width as i32;
+        (*context).height = height as i32;
+        if sys::av_hwframe_ctx_init(frames) < 0 {
+            sys::av_buffer_unref(&mut frames);
+            return None;
+        }
+        Some(HwFrames(frames))
+    }
+}
+
+/// PAM_Edit Video: libavutil's `AVD3D11VADeviceContext`, whose header the
+/// bindings leave out.
+#[repr(C)]
+struct D3d11DeviceContext {
+    device: *mut std::ffi::c_void,
+    device_context: *mut std::ffi::c_void,
+    video_device: *mut std::ffi::c_void,
+    video_context: *mut std::ffi::c_void,
+    lock: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+    unlock: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+    lock_ctx: *mut std::ffi::c_void,
+    bind_flags: u32,
+    misc_flags: u32,
+}
+
+/// PAM_Edit Video: Direct3D 11's `D3D11_BOX`.
+#[repr(C)]
+struct D3d11Box {
+    left: u32,
+    top: u32,
+    front: u32,
+    right: u32,
+    bottom: u32,
+    back: u32,
+}
+
+/// `ID3D11DeviceContext::CopySubresourceRegion`'s slot in the interface's
+/// table: IUnknown's three, ID3D11DeviceChild's four, then the thirty-ninth
+/// of the context's own.
+const COPY_SUBRESOURCE_REGION: usize = 46;
+
+type CopySubresourceRegion = unsafe extern "system" fn(
+    *mut std::ffi::c_void,
+    *mut std::ffi::c_void,
+    u32,
+    u32,
+    u32,
+    u32,
+    *mut std::ffi::c_void,
+    u32,
+    *const D3d11Box,
+);
+
+/// PAM_Edit Video: a decoder's D3D11 surface copied, on the GPU, into a
+/// surface of `frames`. NVENC knows its input surfaces by address, and a
+/// decoder's surfaces are freed with the decoder and their addresses
+/// handed out again to the next one: fed those directly it read a stale
+/// registration and refused the frame. The encoder's own pool lives as
+/// long as the encoder, so it only ever sees those.
+pub(crate) fn copy_surface(frames: &HwFrames, source: &Video) -> Result<Video, ffmpeg::Error> {
+    let mut target = Video::empty();
+    // SAFETY: a live frames context on the D3D11 device, and a live D3D11
+    // frame from a decoder on the same device: data[0] is its texture and
+    // data[1] the index in it. The copy is made under the device's lock,
+    // which libavcodec's decoders take for the same context.
+    unsafe {
+        let code = sys::av_hwframe_get_buffer(frames.0, target.as_mut_ptr(), 0);
+        if code < 0 {
+            return Err(ffmpeg::Error::from(code));
+        }
+        let pool = (*frames.0).data.cast::<sys::AVHWFramesContext>();
+        let device = (*(*pool).device_ctx).hwctx.cast::<D3d11DeviceContext>();
+        let context = (*device).device_context;
+        if context.is_null() {
+            return Err(ffmpeg::Error::InvalidData);
+        }
+        let table = *context.cast::<*const usize>();
+        let copy: CopySubresourceRegion = std::mem::transmute(*table.add(COPY_SUBRESOURCE_REGION));
+        let source_raw = source.as_ptr();
+        let target_raw = target.as_ptr();
+        let area = D3d11Box {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: (*source_raw).width.min((*target_raw).width) as u32,
+            bottom: (*source_raw).height.min((*target_raw).height) as u32,
+            back: 1,
+        };
+        if let Some(lock) = (*device).lock {
+            lock((*device).lock_ctx);
+        }
+        copy(
+            context,
+            (*target_raw).data[0].cast(),
+            (*target_raw).data[1] as usize as u32,
+            0,
+            0,
+            0,
+            (*source_raw).data[0].cast(),
+            (*source_raw).data[1] as usize as u32,
+            &area,
+        );
+        if let Some(unlock) = (*device).unlock {
+            unlock((*device).lock_ctx);
+        }
+    }
+    Ok(target)
+}
+
+/// PAM_Edit Video: the software format a device frame holds, NV12 for
+/// eight-bit 4:2:0 on D3D11.
+pub(crate) fn software_format(frame: &Video) -> Option<Pixel> {
+    // SAFETY: a live frame; a device frame carries its frames context.
+    unsafe {
+        let frames = (*frame.as_ptr()).hw_frames_ctx;
+        if frames.is_null() {
+            return None;
+        }
+        let context = (*frames).data.cast::<sys::AVHWFramesContext>();
+        Some(Pixel::from((*context).sw_format))
+    }
+}
+
+/// PAM_Edit Video: whether video decodes on a discrete card, making the
+/// device first if nothing has yet.
+pub fn on_discrete_card() -> bool {
+    if cfg!(target_os = "windows") && device(HwDevice::D3d11va).is_some() {
+        DISCRETE.load(Ordering::Relaxed)
+    } else {
+        false
+    }
 }
 
 /// The process-wide preference: `0` for software, else one past the
@@ -268,19 +449,39 @@ unsafe impl Sync for Device {}
 
 impl Device {
     fn create(kind: HwDevice) -> Result<Self, ffmpeg::Error> {
+        // PAM_Edit Video: on Windows the default D3D11 adapter is whichever
+        // the display hangs off, which on a machine with an Intel chip
+        // beside an NVIDIA or AMD card is often the Intel one. The card is
+        // asked for by vendor first; the default only when there is none.
+        if kind == HwDevice::D3d11va {
+            for (vendor, name) in [("0x10de", "NVIDIA"), ("0x1002", "AMD")] {
+                if let Ok(device) = Self::create_with(kind, Some(vendor)) {
+                    log::info!("video decode on the {name} card");
+                    DISCRETE.store(true, Ordering::Relaxed);
+                    NVIDIA.store(vendor == "0x10de", Ordering::Relaxed);
+                    return Ok(device);
+                }
+            }
+        }
+        Self::create_with(kind, None)
+    }
+
+    fn create_with(kind: HwDevice, vendor: Option<&str>) -> Result<Self, ffmpeg::Error> {
+        let mut options: *mut sys::AVDictionary = ptr::null_mut();
+        if let Some(vendor) = vendor {
+            let key = std::ffi::CString::new("vendor_id").expect("no nul");
+            let value = std::ffi::CString::new(vendor).expect("no nul");
+            // SAFETY: a fresh dictionary, freed below whatever happens.
+            unsafe { sys::av_dict_set(&mut options, key.as_ptr(), value.as_ptr(), 0) };
+        }
         let mut context: *mut sys::AVBufferRef = ptr::null_mut();
-        // SAFETY: the out-pointer is a valid local; a null device name and
-        // no options ask for the platform's default device, which is the
-        // only one a laptop has.
+        // SAFETY: the out-pointer is a valid local; a null device name asks
+        // for the adapter the options name, or the platform's default.
         let ret = unsafe {
-            sys::av_hwdevice_ctx_create(
-                &mut context,
-                kind.av_type(),
-                ptr::null(),
-                ptr::null_mut(),
-                0,
-            )
+            sys::av_hwdevice_ctx_create(&mut context, kind.av_type(), ptr::null(), options, 0)
         };
+        // SAFETY: ours, and freed once; null is allowed.
+        unsafe { sys::av_dict_free(&mut options) };
         if ret < 0 || context.is_null() {
             return Err(ffmpeg::Error::from(ret));
         }

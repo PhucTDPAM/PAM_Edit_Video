@@ -44,6 +44,8 @@ export struct ExportData {
     queue: [QueueRow],
     /// A queued render is running or waiting.
     queue-busy: bool,
+    /// PAM_Edit Video: a row waits for Render.
+    queue-waiting: bool,
     /// Encode on the GPU (NVENC, Quick Sync, AMF) for every codec.
     gpu-encode: bool,
     /// The rung past the ladder is picked: a size of one's own.
@@ -720,6 +722,8 @@ component ExportFooter inherits VerticalLayout {
     callback enqueue();
     callback queue-remove(index: int);
     callback queue-clear();
+    callback queue-render();
+    callback queue-stop();
 
     property <bool> running: root.data.phase == ExportPhase.running;
 
@@ -741,6 +745,16 @@ component ExportFooter inherits VerticalLayout {
                 vertical-alignment: center;
             }
             Rectangle { horizontal-stretch: 1; }
+            // PAM_Edit Video: queueing starts nothing; Render does, and
+            // Stop halts the running row and sends it back to waiting.
+            if !root.data.queue-busy && root.data.queue-waiting: Button {
+                label: "▶ " + I18n.t("export.queueRender");
+                clicked => { root.queue-render(); }
+            }
+            if root.data.queue-busy: Button {
+                label: "■ " + I18n.t("export.queueStop");
+                clicked => { root.queue-stop(); }
+            }
             Button {
                 label: I18n.t("export.clearFinished");
                 ghost: true;
@@ -829,9 +843,17 @@ component ExportFooter inherits VerticalLayout {
                                 size: 11px;
                                 tint: remove.has-hover ? Theme.fg : Theme.fg-muted;
                             }
+                            // On the press, not the click: the rows are
+                            // rebuilt at every progress tick while a render
+                            // runs, which lost a click between down and up.
                             remove := TouchArea {
                                 mouse-cursor: pointer;
-                                clicked => { root.queue-remove(index); }
+                                pointer-event(event) => {
+                                    if (event.kind == PointerEventKind.down
+                                        && event.button == PointerEventButton.left) {
+                                        root.queue-remove(index);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1025,6 +1047,8 @@ export component ExportDialog inherits Rectangle {
     callback enqueue();
     callback queue-remove(index: int);
     callback queue-clear();
+    callback queue-render();
+    callback queue-stop();
 
     property <bool> running: root.data.phase == ExportPhase.running;
     /// How many columns the width holds. Three groups a column wide need
@@ -1313,6 +1337,8 @@ export component ExportDialog inherits Rectangle {
                     enqueue => { root.enqueue(); }
                     queue-remove(index) => { root.queue-remove(index); }
                     queue-clear => { root.queue-clear(); }
+                    queue-render => { root.queue-render(); }
+                    queue-stop => { root.queue-stop(); }
                 }
             }
         }

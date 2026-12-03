@@ -20,6 +20,7 @@ pub mod media_bin;
 pub mod monitor;
 pub mod pace;
 pub mod project;
+pub mod random;
 pub mod relink;
 pub mod settings;
 pub mod speech;
@@ -42,6 +43,8 @@ pub enum Msg {
     Relink(relink::RelinkMsg),
     /// To the project sheet.
     Project(project::ProjectMsg),
+    /// PAM_Edit Video: to the Random sheet.
+    Random(random::RandomMsg),
     /// To the launch screen's form.
     Start(start::StartMsg),
     /// To the media bin.
