@@ -498,6 +498,42 @@ pub struct ExportOptions {
     pub notify_sound: bool,
     /// The folder opened on the file when a render finishes.
     pub open_folder: bool,
+    /// The person's own presets, after the built-in ones.
+    pub presets: Vec<ExportPreset>,
+}
+
+/// PAM_Edit Video: one export preset - what the sheet's Output and Quality
+/// are set to when it is picked. Zero for the size or the rate is the
+/// timeline's own.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ExportPreset {
+    pub name: String,
+    /// The frame's short side in pixels.
+    pub short: u32,
+    pub rate_num: i64,
+    pub rate_den: i64,
+    /// 0 high, 1 standard, 2 small.
+    pub quality: usize,
+    /// Index into `VideoCodec::ALL`.
+    pub codec: usize,
+    pub audio_kbps: u32,
+    pub ten_bit: bool,
+}
+
+impl Default for ExportPreset {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            short: 0,
+            rate_num: 0,
+            rate_den: 0,
+            quality: 1,
+            codec: 0,
+            audio_kbps: 192,
+            ten_bit: false,
+        }
+    }
 }
 
 impl Default for ExportOptions {
@@ -510,6 +546,7 @@ impl Default for ExportOptions {
             low_priority: false,
             notify_sound: true,
             open_folder: false,
+            presets: Vec::new(),
         }
     }
 }

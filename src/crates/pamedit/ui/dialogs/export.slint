@@ -40,6 +40,14 @@ export struct QueueRow {
 }
 
 export struct ExportData {
+    /// PAM_Edit Video: the presets, built-in then the person's own, and
+    /// Custom last; which one the sheet is set to; whether that one is the
+    /// person's own (it can be deleted); the name typed to save one.
+    presets: [string],
+    preset-details: [string],
+    preset: int,
+    preset-own: bool,
+    preset-name: string,
     /// The render queue, top to bottom.
     queue: [QueueRow],
     /// A queued render is running or waiting.
@@ -388,6 +396,39 @@ component OutputSection inherits DialogSection {
     callback option(key: string, value: string);
 
     title: I18n.t("export.output");
+
+    // PAM_Edit Video: Premiere's presets - pick where the file goes and the
+    // rows below follow; change a row and it is Custom.
+    DialogRow {
+        label: I18n.t("export.preset");
+        Select {
+            current: root.data.preset;
+            options: root.data.presets;
+            details: root.data.preset-details;
+            changed(index) => { root.option("preset", "\{index}"); }
+        }
+    }
+
+    DialogRow {
+        label: I18n.t("export.presetSaveAs");
+        HorizontalLayout {
+            spacing: 6px;
+            Field {
+                value: root.data.preset-name;
+                placeholder: I18n.t("export.presetNamePlaceholder");
+                edited(text) => { root.option("preset-name", text); }
+            }
+            Button {
+                label: I18n.t("export.presetSave");
+                clicked => { root.option("preset-save", ""); }
+            }
+            if root.data.preset-own: Button {
+                label: I18n.t("common.delete");
+                ghost: true;
+                clicked => { root.option("preset-delete", ""); }
+            }
+        }
+    }
 
     DialogRow {
         label: I18n.t("export.resolution");

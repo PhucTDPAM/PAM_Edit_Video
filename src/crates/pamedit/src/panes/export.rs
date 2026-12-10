@@ -21,6 +21,7 @@ use crate::host::{on_ui, spawn};
 use crate::i18n::{self, t, tf};
 use crate::panes::Msg;
 use crate::platform;
+use crate::prefs::ExportPreset;
 use crate::studio::{
     AUDIO_BPS, EXPORT_CRF, EXPORT_SHORT_SIDES, EXPORT_TIERS, RATES, Studio, home_folder,
 };
@@ -187,6 +188,8 @@ pub struct ExportPane {
     /// the ladder's end.
     custom_width: u32,
     custom_height: u32,
+    /// The name typed for a preset about to be saved.
+    preset_name: String,
     /// What the target-size field holds, in MB, as typed.
     target_mb: String,
     /// The replace-the-file question was asked for a queueing, not for an
@@ -222,6 +225,7 @@ impl Default for ExportPane {
             queue_armed: false,
             custom_width: 1920,
             custom_height: 1080,
+            preset_name: String::new(),
             target_mb: String::new(),
             confirming_queue: false,
         }
@@ -804,6 +808,122 @@ impl ExportPane {
         );
     }
 
+    /// PAM_Edit Video: every preset the sheet offers - the built-in ones,
+    /// then the person's own.
+    fn presets(&self, studio: &Studio) -> Vec<ExportPreset> {
+        let mut presets = builtin_presets();
+        presets.extend(studio.prefs.export_options.presets.iter().cloned());
+        presets
+    }
+
+    /// The sheet set as `preset` says. The GPU switch is left as it is:
+    /// a preset says what the file is, not what makes it.
+    fn apply_preset(&mut self, studio: &mut Studio, preset: &ExportPreset) {
+        let ladder = Self::ladder(studio);
+        self.resolution = if preset.short == 0 {
+            Self::own_rung(studio)
+        } else {
+            ladder
+                .iter()
+                .position(|rung| *rung == preset.short)
+                .unwrap_or_else(|| Self::own_rung(studio))
+        };
+        self.rate = if preset.rate_num == 0 || preset.rate_den == 0 {
+            0
+        } else {
+            Self::rates(studio)
+                .iter()
+                .position(|&(num, den)| num * preset.rate_den == preset.rate_num * den)
+                .unwrap_or(0)
+        };
+        self.quality = preset.quality.min(2);
+        let codec = preset.codec.min(pamedit_media::VideoCodec::ALL.len() - 1);
+        self.codec = if pamedit_media::VideoCodec::ALL[codec].encodable() {
+            codec
+        } else {
+            0
+        };
+        self.ten_bit = preset.ten_bit;
+        // A preset is a VBR quality tier, the plain road.
+        self.advanced = false;
+        self.rate_mode = 0;
+        studio.prefs.export_options.audio_kbps = preset.audio_kbps;
+        studio.prefs.save(&studio.host.dirs);
+    }
+
+    /// "1920 × 1080 · H.264 · AAC 320 kbps": what a preset makes of this
+    /// timeline.
+    fn preset_detail(&self, studio: &Studio, preset: &ExportPreset) -> String {
+        let short = if preset.short == 0 { Self::own_short(studio) } else { preset.short };
+        let (width, height) = Self::frame_for(studio, short);
+        let codec = ["H.264", "HEVC", "AV1"][preset.codec.min(2)];
+        let quality = [t("export.high"), t("common.balanced"), t("common.small")][preset.quality.min(2)].clone();
+        format!("{width} × {height} · {codec} · {quality} · AAC {} kbps", preset.audio_kbps)
+    }
+
+    /// The sheet as a preset, under `name`.
+    fn as_preset(&self, studio: &Studio, name: String) -> ExportPreset {
+        let short = if self.is_custom(studio) {
+            0
+        } else {
+            let ladder = Self::ladder(studio);
+            ladder[self.resolution.min(ladder.len() - 1)]
+        };
+        let (rate_num, rate_den) = if self.rate == 0 { (0, 0) } else { self.rate(studio) };
+        ExportPreset {
+            name,
+            short: if short == Self::own_short(studio) { 0 } else { short },
+            rate_num,
+            rate_den,
+            quality: self.quality,
+            codec: self.codec,
+            audio_kbps: studio.prefs.export_options.audio_kbps,
+            ten_bit: self.ten_bit,
+        }
+    }
+
+    /// The preset the sheet is set to now, if it is one: any change after
+    /// picking one makes it the person's own (Custom).
+    fn current_preset(&self, studio: &Studio) -> Option<usize> {
+        if self.is_custom(studio) || self.advanced {
+            return None;
+        }
+        let now = self.as_preset(studio, String::new());
+        let own = Self::own_short(studio);
+        self.presets(studio).iter().position(|preset| {
+            let short = if preset.short == own { 0 } else { preset.short };
+            let rate_same = (preset.rate_num == 0 && now.rate_num == 0)
+                || (now.rate_num != 0 && preset.rate_den != 0
+                    && now.rate_num * preset.rate_den == preset.rate_num * now.rate_den);
+            short == now.short
+                && rate_same
+                && preset.quality == now.quality
+                && preset.codec == now.codec
+                && preset.audio_kbps == now.audio_kbps
+                && preset.ten_bit == now.ten_bit
+        })
+    }
+
+    /// The sheet as it stands, kept as one of the person's presets under
+    /// the name typed - over one of that name already there.
+    fn save_preset(&mut self, studio: &mut Studio) {
+        let presets = &studio.prefs.export_options.presets;
+        let name = if self.preset_name.is_empty() {
+            tf("export.presetDefaultName", &[&(presets.len() + 1)])
+        } else {
+            self.preset_name.clone()
+        };
+        let preset = self.as_preset(studio, name.clone());
+        let presets = &mut studio.prefs.export_options.presets;
+        match presets.iter_mut().find(|preset| preset.name == name) {
+            Some(same) => *same = preset,
+            None => presets.push(preset),
+        }
+        studio.prefs.save(&studio.host.dirs);
+        self.preset_name.clear();
+        studio.notify(&tf("export.presetSaved", &[&name]), false);
+    }
+
     /// The custom size is picked: the rung one past the ladder.
     fn is_custom(&self, studio: &Studio) -> bool {
         self.resolution >= Self::ladder(studio).len()
@@ -841,6 +961,33 @@ impl ExportPane {
             "custom-height" => {
                 if let Ok(height) = number().parse::<u32>() {
                     self.custom_height = height.clamp(16, 8192);
+                }
+                return;
+            }
+            "preset" => {
+                if let Ok(index) = value.parse::<usize>()
+                    && let Some(preset) = self.presets(studio).get(index).cloned()
+                {
+                    self.apply_preset(studio, &preset);
+                }
+                return;
+            }
+            "preset-name" => {
+                self.preset_name = value.trim().to_owned();
+                return;
+            }
+            "preset-save" => {
+                self.save_preset(studio);
+                return;
+            }
+            "preset-delete" => {
+                let builtin = builtin_presets().len();
+                if let Some(index) = self.current_preset(studio)
+                    && index >= builtin
+                {
+                    let removed = studio.prefs.export_options.presets.remove(index - builtin);
+                    studio.notify(&tf("export.presetDeleted", &[&removed.name]), false);
+                    studio.prefs.save(&studio.host.dirs);
                 }
                 return;
             }
@@ -1072,6 +1219,27 @@ impl ExportPane {
             .count();
         ExportData {
             queue: ModelRc::new(VecModel::from(self.queue_rows())),
+            presets: ModelRc::new(VecModel::from(
+                self.presets(studio)
+                    .iter()
+                    .map(|preset| SharedString::from(preset.name.as_str()))
+                    .chain(std::iter::once(SharedString::from(t("export.presetCustom"))))
+                    .collect::<Vec<_>>(),
+            )),
+            preset_details: ModelRc::new(VecModel::from(
+                self.presets(studio)
+                    .iter()
+                    .map(|preset| SharedString::from(self.preset_detail(studio, preset)))
+                    .chain(std::iter::once(SharedString::from(t("export.presetCustomDetail"))))
+                    .collect::<Vec<_>>(),
+            )),
+            preset: self
+                .current_preset(studio)
+                .unwrap_or(self.presets(studio).len()) as i32,
+            preset_own: self
+                .current_preset(studio)
+                .is_some_and(|index| index >= builtin_presets().len()),
+            preset_name: self.preset_name.as_str().into(),
             queue_busy: self.queue_busy(),
             queue_waiting: self.queue.iter().any(|item| item.state == QueueState::Waiting),
             gpu_encode: self.gpu_encode,
@@ -1256,6 +1424,22 @@ fn file_name(typed: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// Two built-in presets with the same settings would show as the first
+    /// whichever was picked: each must differ in something the sheet sets.
+    #[test]
+    fn the_built_in_presets_are_told_apart() {
+        let presets = builtin_presets();
+        for (i, a) in presets.iter().enumerate() {
+            for b in &presets[i + 1..] {
+                let same = (a.short, a.quality, a.codec, a.audio_kbps, a.ten_bit)
+                    == (b.short, b.quality, b.codec, b.audio_kbps, b.ten_bit);
+                assert!(!same, "{} and {} set the same", a.name, b.name);
+            }
+            assert!(a.quality <= 2 && a.codec < pamedit_media::VideoCodec::ALL.len());
+            assert!(AUDIO_RATES.contains(&a.audio_kbps), "{}", a.name);
+        }
+    }
+
     /// A name is a file's or the export does not start: trimmed, never
     /// empty, never a path, and none of the characters Windows refuses.
     #[test]
@@ -1310,6 +1494,30 @@ fn stage_name(stage: &str) -> String {
 
 /// The sheet's audio bitrates, in kbps.
 const AUDIO_RATES: [u32; 4] = [128, 192, 256, 320];
+
+/// PAM_Edit Video: the presets every sheet offers, Premiere's way: where
+/// the file goes decides its size, quality, codec and sound. Each keeps
+/// the timeline's rate and aspect - a 9:16 edit comes out 1080 × 1920.
+fn builtin_presets() -> Vec<ExportPreset> {
+    let preset = |key: &str, short: u32, quality: usize, codec: usize, audio_kbps: u32| {
+        ExportPreset {
+            name: t(key),
+            short,
+            quality,
+            codec,
+            audio_kbps,
+            ..ExportPreset::default()
+        }
+    };
+    vec![
+        preset("export.presetYoutube1080", 1080, 0, 0, 320),
+        preset("export.presetYoutube4k", 2160, 1, 0, 320),
+        preset("export.presetShorts", 1080, 1, 0, 192),
+        preset("export.presetFacebook", 1080, 1, 0, 128),
+        preset("export.presetArchive", 0, 0, 1, 320),
+        preset("export.presetLight", 720, 2, 0, 128),
+    ]
+}
 
 /// What a finished render does beyond saying so: a sound and the folder
 /// opened on the file, each when the options ask.
