@@ -405,6 +405,7 @@ component OutputSection inherits DialogSection {
             current: root.data.preset;
             options: root.data.presets;
             details: root.data.preset-details;
+            details-on-hover: true;
             changed(index) => { root.option("preset", "\{index}"); }
         }
     }
@@ -628,15 +629,27 @@ component AdvancedSection inherits VerticalLayout {
             label: I18n.t("common.mode");
             Select {
                 current: root.data.rate-mode;
-                options: [I18n.t("export.vbr"), I18n.t("export.cbr")];
+                options: [I18n.t("export.vbr"), I18n.t("export.cbr"), I18n.t("export.vbr1pass")];
                 changed(index) => { root.rate-mode-changed(index); }
             }
         }
-        if root.data.rate-mode == 1: DialogRow {
+        if root.data.rate-mode >= 1: DialogRow {
             label: I18n.t("export.targetBitrate");
             Field {
                 value: root.data.bitrate + " kbps";
                 edited(text) => { root.bitrate-changed(text); }
+            }
+        }
+        // PAM_Edit Video: VBR, 1 pass's ceiling, which follows the target.
+        if root.data.rate-mode == 2: DialogRow {
+            label: I18n.t("export.maxBitrate");
+            Text {
+                text: Math.round(root.data.bitrate * 1.2) + " kbps";
+                color: Theme.fg-muted;
+                font-family: Theme.font-technical;
+                font-size: Theme.fs;
+                vertical-alignment: center;
+                horizontal-alignment: right;
             }
         }
         // PAM_Edit Video: a size in MB made a bitrate, as PamExport does.

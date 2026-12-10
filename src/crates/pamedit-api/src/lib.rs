@@ -557,6 +557,22 @@ impl Api {
                 ApiError::invalid(format!("unknown colour range {name:?}: limited or full"))
             })?,
         };
+        let rate_mode = match spec.rate_mode.as_deref() {
+            None => export::RateMode::Vbr,
+            Some(name) => export::RateMode::ALL
+                .into_iter()
+                .find(|mode| mode.name() == name)
+                .ok_or_else(|| {
+                    ApiError::invalid(format!("unknown rate mode {name:?}: vbr, cbr or vbr1pass"))
+                })?,
+        };
+        let bitrate_kbps = spec.bitrate_kbps.unwrap_or(0);
+        if rate_mode != export::RateMode::Vbr && bitrate_kbps == 0 {
+            return Err(ApiError::invalid(format!(
+                "rate mode {:?} needs bitrateKbps",
+                rate_mode.name()
+            )));
+        }
         let host_spec = export::ExportSpec {
             output: spec.output.clone(),
             crf: spec.crf.unwrap_or(DEFAULT_CRF),
@@ -566,12 +582,12 @@ impl Api {
                 .unwrap_or_else(|| DEFAULT_PRESET.to_owned()),
             codec,
             ten_bit: spec.ten_bit.unwrap_or(false),
-            rate_mode: export::RateMode::Vbr,
-            bitrate_kbps: 0,
+            rate_mode,
+            bitrate_kbps,
             color_range,
             hdr,
             gpu_encode: spec.gpu_encode.unwrap_or(false),
-            audio_kbps: 192,
+            audio_kbps: spec.audio_kbps.unwrap_or(192),
             encoder_threads: 0,
         };
 

@@ -293,6 +293,17 @@ pub struct ExportSpec {
     /// window's sheet does. Off when absent.
     #[serde(default)]
     pub gpu_encode: Option<bool>,
+    /// PAM_Edit Video: "vbr" (the CRF's constant quality, the default),
+    /// "cbr" or "vbr1pass" (Premiere's VBR, 1 pass: `bitrateKbps` the
+    /// target, peaks a fifth over it).
+    #[serde(default)]
+    pub rate_mode: Option<String>,
+    /// PAM_Edit Video: the bitrate for "cbr" and "vbr1pass", in kbps.
+    #[serde(default)]
+    pub bitrate_kbps: Option<u32>,
+    /// PAM_Edit Video: the sound's AAC bitrate in kbps; 192 when absent.
+    #[serde(default)]
+    pub audio_kbps: Option<u32>,
 }
 
 /// What a request hands back. Serialised as the payload alone: the variant

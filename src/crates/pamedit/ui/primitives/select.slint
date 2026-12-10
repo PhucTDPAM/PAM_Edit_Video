@@ -18,6 +18,11 @@ export component Select inherits Rectangle {
     /// end simply have none. The trigger never shows it: it is what you open
     /// the list to compare.
     in property <[string]> details;
+    /// PAM_Edit Video: the details are not set beside every row but shown
+    /// for the row under the pointer, in a strip at the list's foot, and
+    /// for the current option in a tip over the trigger - for long details
+    /// that would crowd long names.
+    in property <bool> details-on-hover;
     in-out property <int> current;
     in property <string> placeholder: "Select";
     /// leading adornment on the trigger
@@ -55,7 +60,8 @@ export component Select inherits Rectangle {
     /// at nine or so. Past the cap the list scrolls, under a wheel or a
     /// finger - see `flick`.
     property <length> content-h: root.options.length * root.row-h + 8px;
-    property <length> list-h: Math.min(240px, root.content-h);
+    property <length> list-h: Math.min(root.details-on-hover ? 320px : 240px, root.content-h);
+    property <length> foot-h: root.details-on-hover ? 26px : 0px;
     /// How far down the rows are parked: the list's Flickable's own
     /// viewport, which is zero or less. Clamped on read, so a list that
     /// reopens shorter cannot leave the rows parked beyond its end.
@@ -246,7 +252,10 @@ export component Select inherits Rectangle {
     // Only where the mark replaced the words. A trigger showing its label is
     // already saying what a tip would say, and the open list says it too.
     Tip {
-        text: root.marked ? root.label : "";
+        text: root.marked ? root.label
+            : (root.details-on-hover && root.current >= 0 && root.current < root.details.length)
+                ? root.details[root.current]
+                : "";
         active: trigger.has-hover && root.enabled && !root.open;
     }
 
@@ -265,7 +274,7 @@ export component Select inherits Rectangle {
         x: root.width - root.list-w;
         y: root.height + 4px;
         width: root.list-w;
-        height: root.list-h;
+        height: root.list-h + root.foot-h;
         close-policy: close-on-click-outside;
 
         // The popup is torn down on close, so `init` runs on every open.
@@ -322,6 +331,8 @@ export component Select inherits Rectangle {
             // ever tapped, never dragged, so nothing loses a gesture to it:
             // a tap reaches the row, a drag past the threshold scrolls.
             flick := Flickable {
+                y: 0;
+                height: root.list-h;
                 content-y <=> root.content-y;
                 content-width: self.width;
                 content-height: root.content-h;
@@ -363,7 +374,7 @@ export component Select inherits Rectangle {
                             overflow: elide;
                         }
 
-                        if index < root.details.length: Text {
+                        if index < root.details.length && !root.details-on-hover: Text {
                             text: root.details[index];
                             color: index == root.active && !root.off(index) ? Theme.on-accent : Theme.fg-dim;
                             font-family: Theme.font-technical;
@@ -398,10 +409,29 @@ export component Select inherits Rectangle {
                 }
             }
 
+            // The row under the pointer, spelled out.
+            if root.details-on-hover: Rectangle {
+                y: root.list-h;
+                height: root.foot-h;
+                background: Theme.field;
+                Text {
+                    x: 10px;
+                    width: parent.width - 20px;
+                    height: parent.height;
+                    text: (root.active >= 0 && root.active < root.details.length)
+                        ? root.details[root.active] : "";
+                    color: Theme.fg-muted;
+                    font-family: Theme.font-technical;
+                    font-size: Theme.fs-sm;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+
             ThinScrollbar {
                 x: parent.width - self.width - 1px;
                 y: 1px;
-                height: parent.height - 2px;
+                height: root.list-h - 2px;
                 viewport: root.list-h;
                 content: root.content-h;
                 offset: root.at;

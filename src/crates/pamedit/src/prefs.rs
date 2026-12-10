@@ -519,6 +519,13 @@ pub struct ExportPreset {
     pub codec: usize,
     pub audio_kbps: u32,
     pub ten_bit: bool,
+    /// Premiere's "VBR, 1 pass" target in kbps; zero is the quality tier
+    /// (constant quality) instead.
+    pub target_kbps: u32,
+    /// The target is for 1080p at 30 fps and follows the frame: more
+    /// pixels or a faster rate, more bits - Premiere's Match Source -
+    /// Adaptive presets.
+    pub adaptive: bool,
 }
 
 impl Default for ExportPreset {
@@ -532,6 +539,8 @@ impl Default for ExportPreset {
             codec: 0,
             audio_kbps: 192,
             ten_bit: false,
+            target_kbps: 0,
+            adaptive: false,
         }
     }
 }

@@ -253,7 +253,15 @@ pub enum RateMode {
     /// Only the soft encoders support it; hardware encoders fall back to
     /// VBR because their rate control differs.
     Cbr,
+    /// PAM_Edit Video: Premiere's "VBR, 1 pass": `bitrate_kbps` is the
+    /// average aimed at, and busy seconds may rise to [`TARGET_PEAK`] times
+    /// it. One pass, so the GPU's encoders run it at their full speed.
+    Target,
 }
+
+/// How far over the target a [`RateMode::Target`] encode may go in its
+/// busiest seconds, Premiere's maximum bitrate over its target.
+pub const TARGET_PEAK: f32 = 1.2;
 
 impl RateMode {
     /// The name a document or a request stores.
@@ -261,11 +269,12 @@ impl RateMode {
         match self {
             RateMode::Vbr => "vbr",
             RateMode::Cbr => "cbr",
+            RateMode::Target => "vbr1pass",
         }
     }
 
     /// Every mode, in the order a menu lists them.
-    pub const ALL: [RateMode; 2] = [RateMode::Vbr, RateMode::Cbr];
+    pub const ALL: [RateMode; 3] = [RateMode::Vbr, RateMode::Cbr, RateMode::Target];
 }
 
 /// Encoder settings.
@@ -644,6 +653,7 @@ fn open_video(
         family.pixel_format(options.ten_bit)
     };
     let cbr = options.rate_mode == RateMode::Cbr && options.bitrate_kbps > 0;
+    let target = options.rate_mode == RateMode::Target && options.bitrate_kbps > 0;
     let mut video = ffmpeg::codec::Context::new_with_codec(codec)
         .encoder()
         .video()
@@ -702,7 +712,7 @@ fn open_video(
     // The encoders steered by a bitrate alone take one whatever the mode:
     // the target in CBR, and in VBR the rate the CRF would come to.
     if family.steered_by_bitrate() {
-        let kbps = if cbr {
+        let kbps = if cbr || target {
             options.bitrate_kbps
         } else {
             implied_kbps(options.codec, options.crf, width, height, rate)
@@ -720,6 +730,11 @@ fn open_video(
     // makes a CBR a CBR; `bufsize == bitrate` is where it starts
     // holding the target.
     let bufsize = format!("{}k", options.bitrate_kbps);
+    // A target's peak, and two seconds of the peak as its buffer: room for
+    // a busy stretch to borrow from the calm ones around it.
+    let peak_kbps = (options.bitrate_kbps as f32 * TARGET_PEAK).round() as u32;
+    let peak = format!("{peak_kbps}k");
+    let peak_buffer = format!("{}k", peak_kbps * 2);
     let settings = match encoder_name {
         // libx264 / libx265 both take a bitrate, -minrate and -maxrate
         // for CBR; VBR is the CRF that already shipped. The bitrate is
@@ -747,6 +762,12 @@ fn open_video(
             "maxrate" => bitrate.as_str(),
             "bufsize" => bufsize.as_str(),
             "x265-params" => "strict-cbr=1",
+        },
+        "libx264" | "libx265" if target => ffmpeg::dict! {
+            "preset" => options.preset.as_str(),
+            "b" => bitrate.as_str(),
+            "maxrate" => peak.as_str(),
+            "bufsize" => peak_buffer.as_str(),
         },
         "libx264" | "libx265" => ffmpeg::dict! {
             "preset" => options.preset.as_str(),
@@ -791,6 +812,13 @@ fn open_video(
             "maxrate" => bitrate.as_str(),
             "bufsize" => bufsize.as_str(),
         },
+        _ if family == Family::Nvenc && target => ffmpeg::dict! {
+            "preset" => nvenc_preset(&options.preset),
+            "rc" => "vbr",
+            "b" => bitrate.as_str(),
+            "maxrate" => peak.as_str(),
+            "bufsize" => peak_buffer.as_str(),
+        },
         _ if family == Family::Nvenc => ffmpeg::dict! {
             "preset" => nvenc_preset(&options.preset),
             "rc" => "vbr",
@@ -804,6 +832,12 @@ fn open_video(
             "maxrate" => bitrate.as_str(),
             "bufsize" => bufsize.as_str(),
         },
+        _ if family == Family::Qsv && target => ffmpeg::dict! {
+            "preset" => "medium",
+            "b" => bitrate.as_str(),
+            "maxrate" => peak.as_str(),
+            "bufsize" => peak_buffer.as_str(),
+        },
         _ if family == Family::Qsv => ffmpeg::dict! {
             "preset" => "medium",
             "global_quality" => &options.crf.clamp(1, 51).to_string(),
@@ -812,6 +846,12 @@ fn open_video(
             "quality" => "quality",
             "rc" => "cbr",
             "b" => bitrate.as_str(),
+        },
+        _ if family == Family::Amf && target => ffmpeg::dict! {
+            "quality" => "quality",
+            "rc" => "vbr_peak",
+            "b" => bitrate.as_str(),
+            "maxrate" => peak.as_str(),
         },
         _ if family == Family::Amf => ffmpeg::dict! {
             "quality" => "quality",
@@ -826,6 +866,11 @@ fn open_video(
     // read off the context: headers with every keyframe, and a PQ
     // file's mastering display.
     let mut settings = settings;
+    // PAM_Edit Video: H.264's High profile, as Premiere writes it: NVENC
+    // otherwise settles on Main, which spends more bits on the same look.
+    if encoder_name == "h264_nvenc" && !options.ten_bit {
+        settings.set("profile", "high");
+    }
     // AMF writes ten-bit pictures under the Main profile unless told, and
     // a Main stream with ten-bit samples is one D3D11 will not decode.
     if encoder_name == "hevc_amf" && options.ten_bit {

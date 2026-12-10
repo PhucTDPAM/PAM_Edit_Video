@@ -291,7 +291,7 @@ impl ExportPane {
                 self.color_range = (index.max(0) as usize).min(ColorRange::ALL.len() - 1);
             }
             ExportMsg::AdvancedToggled(on) => self.advanced = on,
-            ExportMsg::RateModeChanged(index) => self.rate_mode = index.max(0) as usize,
+            ExportMsg::RateModeChanged(index) => self.rate_mode = (index.max(0) as usize).min(2),
             ExportMsg::BitrateChanged(text) => {
                 let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
                 if let Ok(value) = digits.parse::<u32>() {
@@ -575,7 +575,7 @@ impl ExportPane {
         let pixels = (width as f32 * height as f32) / (1920.0 * 1080.0);
         // In CBR the bitrate is the number, not the tier; the pixels, rate
         // and codec factors no longer apply because the encoder is pinned.
-        let video = if self.advanced && self.rate_mode == 1 {
+        let video = if self.advanced && self.rate_mode >= 1 {
             self.bitrate as f32 * 1000.0
         } else {
             EXPORT_TIERS[tier.min(2)]
@@ -844,9 +844,18 @@ impl ExportPane {
             0
         };
         self.ten_bit = preset.ten_bit;
-        // A preset is a VBR quality tier, the plain road.
-        self.advanced = false;
-        self.rate_mode = 0;
+        self.color_range = 0;
+        // A target is Premiere's VBR, 1 pass, which the Advanced section
+        // holds and shows; no target is the quality tier alone.
+        let target = self.preset_target(studio, preset);
+        if target > 0 {
+            self.advanced = true;
+            self.rate_mode = 2;
+            self.bitrate = target;
+        } else {
+            self.advanced = false;
+            self.rate_mode = 0;
+        }
         studio.prefs.export_options.audio_kbps = preset.audio_kbps;
         studio.prefs.save(&studio.host.dirs);
     }
@@ -857,8 +866,20 @@ impl ExportPane {
         let short = if preset.short == 0 { Self::own_short(studio) } else { preset.short };
         let (width, height) = Self::frame_for(studio, short);
         let codec = ["H.264", "HEVC", "AV1"][preset.codec.min(2)];
-        let quality = [t("export.high"), t("common.balanced"), t("common.small")][preset.quality.min(2)].clone();
-        format!("{width} × {height} · {codec} · {quality} · AAC {} kbps", preset.audio_kbps)
+        let target = self.preset_target(studio, preset);
+        let rate = if target > 0 {
+            let mbps = |kbps: f32| {
+                let text = format!("{:.1}", kbps / 1000.0);
+                text.trim_end_matches(".0").to_owned()
+            };
+            tf(
+                "export.presetVbrDetail",
+                &[&mbps(target as f32), &mbps(target as f32 * pamedit_media::TARGET_PEAK)],
+            )
+        } else {
+            [t("export.high"), t("common.balanced"), t("common.small")][preset.quality.min(2)].clone()
+        };
+        format!("{width} × {height} · {codec} · {rate} · AAC {} kbps · 48 kHz", preset.audio_kbps)
     }
 
     /// The sheet as a preset, under `name`.
@@ -879,13 +900,35 @@ impl ExportPane {
             codec: self.codec,
             audio_kbps: studio.prefs.export_options.audio_kbps,
             ten_bit: self.ten_bit,
+            target_kbps: if self.advanced && self.rate_mode == 2 { self.bitrate } else { 0 },
+            adaptive: false,
         }
+    }
+
+    /// The target `preset` comes to on this timeline, in kbps, or zero for
+    /// none: an adaptive one's is for 1080p at 30 fps, scaled by the frame's
+    /// pixels and by half again from 48 fps up, rounded to 100 kbps.
+    fn preset_target(&self, studio: &Studio, preset: &ExportPreset) -> u32 {
+        if preset.target_kbps == 0 || !preset.adaptive {
+            return preset.target_kbps;
+        }
+        let short = if preset.short == 0 { Self::own_short(studio) } else { preset.short };
+        let (width, height) = Self::frame_for(studio, short);
+        let pixels = (width as f64 * height as f64) / (1920.0 * 1080.0);
+        let rates = Self::rates(studio);
+        let (num, den) = rates[0];
+        let fast = if num as f64 / den.max(1) as f64 >= 47.0 { 1.5 } else { 1.0 };
+        let kbps = preset.target_kbps as f64 * pixels * fast;
+        ((kbps / 100.0).round() as u32 * 100).clamp(500, 200_000)
     }
 
     /// The preset the sheet is set to now, if it is one: any change after
     /// picking one makes it the person's own (Custom).
     fn current_preset(&self, studio: &Studio) -> Option<usize> {
-        if self.is_custom(studio) || self.advanced {
+        // CBR, or full range, is no preset's.
+        if self.is_custom(studio)
+            || (self.advanced && (self.rate_mode == 1 || self.color_range != 0))
+        {
             return None;
         }
         let now = self.as_preset(studio, String::new());
@@ -895,9 +938,11 @@ impl ExportPane {
             let rate_same = (preset.rate_num == 0 && now.rate_num == 0)
                 || (now.rate_num != 0 && preset.rate_den != 0
                     && now.rate_num * preset.rate_den == preset.rate_num * now.rate_den);
+            let target = self.preset_target(studio, preset);
             short == now.short
                 && rate_same
-                && preset.quality == now.quality
+                && target == now.target_kbps
+                && (target > 0 || preset.quality == now.quality)
                 && preset.codec == now.codec
                 && preset.audio_kbps == now.audio_kbps
                 && preset.ten_bit == now.ten_bit
@@ -1165,12 +1210,12 @@ impl ExportPane {
             preset: "veryfast".into(),
             codec: self.codec(studio),
             ten_bit: self.deep(studio),
-            rate_mode: if self.advanced && self.rate_mode == 1 {
-                pamedit_media::RateMode::Cbr
-            } else {
-                pamedit_media::RateMode::Vbr
+            rate_mode: match (self.advanced, self.rate_mode) {
+                (true, 1) => pamedit_media::RateMode::Cbr,
+                (true, 2) => pamedit_media::RateMode::Target,
+                _ => pamedit_media::RateMode::Vbr,
             },
-            bitrate_kbps: if self.advanced && self.rate_mode == 1 {
+            bitrate_kbps: if self.advanced && self.rate_mode >= 1 {
                 self.bitrate
             } else {
                 0
@@ -1431,8 +1476,8 @@ mod tests {
         let presets = builtin_presets();
         for (i, a) in presets.iter().enumerate() {
             for b in &presets[i + 1..] {
-                let same = (a.short, a.quality, a.codec, a.audio_kbps, a.ten_bit)
-                    == (b.short, b.quality, b.codec, b.audio_kbps, b.ten_bit);
+                let same = (a.short, a.target_kbps, a.adaptive, a.codec, a.audio_kbps, a.ten_bit)
+                    == (b.short, b.target_kbps, b.adaptive, b.codec, b.audio_kbps, b.ten_bit);
                 assert!(!same, "{} and {} set the same", a.name, b.name);
             }
             assert!(a.quality <= 2 && a.codec < pamedit_media::VideoCodec::ALL.len());
@@ -1498,24 +1543,31 @@ const AUDIO_RATES: [u32; 4] = [128, 192, 256, 320];
 /// PAM_Edit Video: the presets every sheet offers, Premiere's way: where
 /// the file goes decides its size, quality, codec and sound. Each keeps
 /// the timeline's rate and aspect - a 9:16 edit comes out 1080 × 1920.
+///
+/// Premiere 2025's H.264 presets by their own names, each "VBR, 1 pass"
+/// at its target with the peak [`pamedit_media::TARGET_PEAK`] over it, and
+/// AAC at 48 kHz. Short side zero is the timeline's own (Match Source).
 fn builtin_presets() -> Vec<ExportPreset> {
-    let preset = |key: &str, short: u32, quality: usize, codec: usize, audio_kbps: u32| {
+    let preset = |name: &str, short: u32, target_kbps: u32, adaptive: bool, audio_kbps: u32| {
         ExportPreset {
-            name: t(key),
+            name: name.to_owned(),
             short,
-            quality,
-            codec,
+            target_kbps,
+            adaptive,
             audio_kbps,
             ..ExportPreset::default()
         }
     };
     vec![
-        preset("export.presetYoutube1080", 1080, 0, 0, 320),
-        preset("export.presetYoutube4k", 2160, 1, 0, 320),
-        preset("export.presetShorts", 1080, 1, 0, 192),
-        preset("export.presetFacebook", 1080, 1, 0, 128),
-        preset("export.presetArchive", 0, 0, 1, 320),
-        preset("export.presetLight", 720, 2, 0, 128),
+        preset("Match Source - Adaptive High Bitrate", 0, 10_000, true, 320),
+        preset("Match Source - Adaptive Medium Bitrate", 0, 6_000, true, 192),
+        preset("Match Source - Adaptive Low Bitrate", 0, 3_000, true, 128),
+        preset("High Quality 1080p HD", 1080, 20_000, false, 320),
+        preset("High Quality 2160p 4K", 2160, 80_000, false, 320),
+        preset("YouTube 1080p Full HD", 1080, 16_000, false, 320),
+        preset("YouTube 2160p 4K Ultra HD", 2160, 40_000, false, 320),
+        preset("Facebook 1080p Full HD", 1080, 12_000, false, 320),
+        preset("TikTok 1080p Full HD", 1080, 15_000, false, 320),
     ]
 }
 

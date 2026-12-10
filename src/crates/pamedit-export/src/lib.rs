@@ -423,7 +423,7 @@ fn rate_mode_by_name<'de, D: serde::Deserializer<'de>>(
         .iter()
         .find(|mode| mode.name() == name)
         .copied()
-        .ok_or_else(|| serde::de::Error::custom(format!("unknown rate mode {name:?}: vbr or cbr")))
+        .ok_or_else(|| serde::de::Error::custom(format!("unknown rate mode {name:?}: vbr, cbr or vbr1pass")))
 }
 
 /// What the export loop calls to report and to ask "should I stop?".
