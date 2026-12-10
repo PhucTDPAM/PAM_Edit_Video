@@ -61,7 +61,8 @@ export component Select inherits Rectangle {
     /// finger - see `flick`.
     property <length> content-h: root.options.length * root.row-h + 8px;
     property <length> list-h: Math.min(root.details-on-hover ? 320px : 240px, root.content-h);
-    property <length> foot-h: root.details-on-hover ? 26px : 0px;
+    /// Two lines: a preset's details run longer than its name.
+    property <length> foot-h: root.details-on-hover ? 42px : 0px;
     /// How far down the rows are parked: the list's Flickable's own
     /// viewport, which is zero or less. Clamped on read, so a list that
     /// reopens shorter cannot leave the rows parked beyond its end.
@@ -265,7 +266,9 @@ export component Select inherits Rectangle {
     /// A marked trigger is only as wide as its icon, and the list it opens
     /// is the one place the options are written, so the list may not
     /// inherit that width.
-    property <length> list-w: Math.max(root.width, measure.preferred-width + 59px);
+    property <length> list-w: Math.max(
+        Math.max(root.width, measure.preferred-width + 59px),
+        root.details-on-hover ? 380px : 0px);
 
     list := PopupWindow {
         // Right edge on the trigger's right edge: a list wider than an
@@ -424,6 +427,7 @@ export component Select inherits Rectangle {
                     font-family: Theme.font-technical;
                     font-size: Theme.fs-sm;
                     vertical-alignment: center;
+                    wrap: word-wrap;
                     overflow: elide;
                 }
             }
