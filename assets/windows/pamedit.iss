@@ -77,3 +77,6 @@ Name: "{autodesktop}\PAM_Edit Video"; Filename: "{app}\pamedit.exe"; IconFilenam
 
 [Run]
 Filename: "{app}\pamedit.exe"; Description: "{cm:LaunchProgram,PAM_Edit Video}"; Flags: nowait postinstall skipifsilent
+; PAM_Edit Video: an update from the app runs the setup silently; the new
+; build starts once it is in, as the person who asked for it.
+Filename: "{app}\pamedit.exe"; Flags: nowait runasoriginaluser; Check: WizardSilent

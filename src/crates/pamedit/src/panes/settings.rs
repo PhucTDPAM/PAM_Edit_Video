@@ -79,6 +79,9 @@ pub enum SettingsMsg {
     UpdatesFetched(Result<Vec<Release>, String>),
     /// A release picked from the Version page's list.
     VersionChosen(i32),
+    /// PAM_Edit Video: the launch's update question answered yes: the
+    /// newest release goes in, with the Version page up to show it.
+    InstallLatest,
     /// Put the picked release in this one's place.
     InstallVersion,
     InstallCancel,
@@ -183,6 +186,9 @@ pub struct SettingsPane {
     /// GitHub has answered this run: the page asks once when it is opened,
     /// and again only when the button is pressed.
     checked: bool,
+    /// PAM_Edit Video: the launch's own look for a newer release is out;
+    /// its answer asks the person, where the page's would not.
+    offer_update: bool,
     /// A switch in flight: megabytes fetched, and megabytes in all once
     /// the server has said.
     install: Option<(f32, f32)>,
@@ -215,6 +221,12 @@ impl SettingsPane {
                 Self::apply_download_source(studio);
                 self.apply_server(studio);
                 self.refresh(studio);
+                // PAM_Edit Video: a build an installer put in looks for a
+                // newer release on every launch, and asks.
+                if updates::installed_as().is_ok() {
+                    self.offer_update = true;
+                    self.check_updates();
+                }
             }
             SettingsMsg::Open => {
                 self.refresh(studio);
@@ -397,8 +409,23 @@ impl SettingsPane {
                         // the one most people opened the page for.
                         self.version_choice = 0;
                         self.releases = releases;
+                        if std::mem::take(&mut self.offer_update)
+                            && let Standing::Behind(newer) = updates::standing(current, &self.releases)
+                            && studio.confirm.is_none()
+                            && self.install.is_none()
+                        {
+                            log::info!("update: {newer} is out; asking");
+                            studio.confirm = Some(crate::studio::Confirm::Update {
+                                version: newer.to_string(),
+                            });
+                        }
                     }
-                    Err(error) => self.update_status = tf("settings.couldNotCheck", &[&error]),
+                    Err(error) => {
+                        if std::mem::take(&mut self.offer_update) {
+                            log::info!("update: could not look for a newer release: {error}");
+                        }
+                        self.update_status = tf("settings.couldNotCheck", &[&error]);
+                    }
                 }
             }
             SettingsMsg::VersionChosen(index) => {
@@ -406,6 +433,14 @@ impl SettingsPane {
                     (index.max(0) as usize).min(self.releases.len().saturating_sub(1));
             }
             SettingsMsg::InstallVersion => self.install_version(studio),
+            SettingsMsg::InstallLatest => {
+                // Newest first: the one the question named.
+                self.version_choice = 0;
+                self.refresh(studio);
+                self.open = true;
+                self.tab = VERSION_PAGE;
+                self.install_version(studio);
+            }
             SettingsMsg::InstallCancel => self.install_cancel.store(true, Ordering::Relaxed),
             SettingsMsg::InstallProgress { fetched, total } => {
                 if self.install.is_some() {

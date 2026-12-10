@@ -33,17 +33,20 @@ use std::sync::atomic::AtomicBool;
 use crate::dirs::AppDirs;
 use crate::models;
 
-/// The repository the releases are read from. Empty: PAM_Edit Video does
-/// not update itself over the network; see [`fetch_releases`].
-pub const REPO: &str = "";
+/// The repository the releases are read from. PAM_Edit Video: a public
+/// repository that holds the release packages alone; the source stays in
+/// a private one.
+pub const REPO: &str = "PhucTDPAM/PAM_Edit_Video-releases";
 
 /// The first release with a Version page: the earliest one a person can
 /// come back from, so the earliest one offered.
-pub const FIRST_SWITCHABLE: Version = Version::new(0, 2, 5);
+/// PAM_Edit Video: 0.2.9, the first build that updates itself.
+pub const FIRST_SWITCHABLE: Version = Version::new(0, 2, 9);
 
 /// GitHub's list of the repository's releases, newest first. A hundred
 /// covers years of releases at this pace.
-const RELEASES_URL: &str = "";
+const RELEASES_URL: &str =
+    "https://api.github.com/repos/PhucTDPAM/PAM_Edit_Video-releases/releases?per_page=100";
 
 /// What a download that was stopped says.
 pub const CANCELLED: &str = "the download was cancelled";
@@ -174,8 +177,6 @@ fn github_message(value: &serde_json::Value) -> String {
 
 /// Asks GitHub for the releases; see [`releases_from_json`].
 pub fn fetch_releases() -> Result<Vec<Release>, String> {
-    // PAM_Edit Video: online updates are turned off, so nothing is asked of
-    // any server. A new version is installed by hand.
     if REPO.is_empty() || RELEASES_URL.is_empty() {
         return Err("online updates are turned off in this build".to_owned());
     }
@@ -497,8 +498,14 @@ pub enum Installed {
 /// this build's place.
 pub fn install(package: &Path, kind: PackageKind) -> Result<Installed, String> {
     match kind {
+        // PAM_Edit Video: silent, with its progress window alone - the
+        // person said yes in the app already. It closes what is left of
+        // this one, installs in the mode the last install used (asking
+        // for an administrator only when that was for the whole machine),
+        // and starts the new build itself (see pamedit.iss).
         PackageKind::Setup => {
             Command::new(package)
+                .args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"])
                 .spawn()
                 .map_err(|error| format!("could not start {}: {error}", package.display()))?;
             Ok(Installed::InstallerRunning)
@@ -725,12 +732,12 @@ mod tests {
 
     const RELEASES: &str = r#"[
         {"tag_name": "nightly", "draft": false, "prerelease": true, "published_at": "2026-10-03T01:00:00Z"},
-        {"tag_name": "v0.2.7", "draft": true, "prerelease": false, "published_at": null},
+        {"tag_name": "v0.2.11", "draft": true, "prerelease": false, "published_at": null},
         {"tag_name": "v0.3.0-beta.1", "draft": false, "prerelease": true, "published_at": "2026-10-02T12:00:00Z"},
-        {"tag_name": "v0.2.5", "draft": false, "prerelease": false, "published_at": "2026-09-28T09:30:00Z"},
-        {"tag_name": "v0.2.6", "draft": false, "prerelease": false, "published_at": "2026-10-01T17:34:02Z"},
-        {"tag_name": "v0.2.4", "draft": false, "prerelease": false, "published_at": "2026-09-24T17:34:02Z"},
-        {"tag_name": "v0.2.6", "draft": false, "prerelease": false, "published_at": "2026-10-01T17:34:02Z"}
+        {"tag_name": "v0.2.9", "draft": false, "prerelease": false, "published_at": "2026-09-28T09:30:00Z"},
+        {"tag_name": "v0.2.10", "draft": false, "prerelease": false, "published_at": "2026-10-01T17:34:02Z"},
+        {"tag_name": "v0.2.8", "draft": false, "prerelease": false, "published_at": "2026-09-24T17:34:02Z"},
+        {"tag_name": "v0.2.10", "draft": false, "prerelease": false, "published_at": "2026-10-01T17:34:02Z"}
     ]"#;
 
     #[test]
@@ -740,8 +747,8 @@ mod tests {
             .iter()
             .map(|release| release.version.to_string())
             .collect();
-        assert_eq!(versions, ["0.2.6", "0.2.5"]);
-        assert_eq!(releases[0].tag, "v0.2.6");
+        assert_eq!(versions, ["0.2.10", "0.2.9"]);
+        assert_eq!(releases[0].tag, "v0.2.10");
         assert_eq!(releases[0].published, "2026-10-01");
         assert_eq!(releases[1].published, "2026-09-28");
         assert!(releases_from_json("[]").expect("reads").is_empty());
@@ -759,11 +766,11 @@ mod tests {
     fn standing_says_where_this_build_sits() {
         let releases = releases_from_json(RELEASES).expect("reads");
         assert_eq!(
-            standing(Version::new(0, 2, 5), &releases),
-            Standing::Behind(Version::new(0, 2, 6))
+            standing(Version::new(0, 2, 9), &releases),
+            Standing::Behind(Version::new(0, 2, 10))
         );
-        assert_eq!(standing(Version::new(0, 2, 6), &releases), Standing::Latest);
-        assert_eq!(standing(Version::new(0, 2, 7), &releases), Standing::Ahead);
+        assert_eq!(standing(Version::new(0, 2, 10), &releases), Standing::Latest);
+        assert_eq!(standing(Version::new(0, 2, 11), &releases), Standing::Ahead);
         assert_eq!(standing(Version::new(0, 2, 6), &[]), Standing::NoReleases);
     }
 
@@ -858,8 +865,8 @@ mod tests {
             assert!(!kind.key().is_empty());
         }
         assert_eq!(
-            manifest_url("v0.2.6"),
-            ""
+            manifest_url("v0.2.9"),
+            "https://github.com/PhucTDPAM/PAM_Edit_Video-releases/releases/download/v0.2.9/manifest.json"
         );
     }
 

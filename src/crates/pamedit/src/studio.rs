@@ -1894,6 +1894,8 @@ pub enum Confirm {
     RemoveTrack { track_id: String },
     /// Exporting over a file that is already at `path`.
     ReplaceExport { path: String },
+    /// PAM_Edit Video: a newer release is out; install it now?
+    Update { version: String },
 }
 
 /// One clip on the clipboard: the clip as it was when copied, and the row
@@ -2184,6 +2186,11 @@ impl Studio {
                     crate::panes::export::ExportMsg::Overwrite,
                 ));
             }
+            Some(Confirm::Update { .. }) => {
+                self.handle(crate::panes::Msg::Settings(
+                    crate::panes::settings::SettingsMsg::InstallLatest,
+                ));
+            }
             None => {}
         }
     }
@@ -2211,6 +2218,7 @@ impl Studio {
                     title: t("timeline.deleteTrackTitle").into(),
                     message: message.into(),
                     action: t("common.delete").into(),
+                    calm: false,
                 }
             }
             Confirm::ReplaceExport { path } => crate::ui::ConfirmData {
@@ -2218,6 +2226,18 @@ impl Studio {
                 title: t("export.replaceFileTitle").into(),
                 message: tf("export.replaceFileMessage", &[path]).into(),
                 action: t("export.replace").into(),
+                calm: false,
+            },
+            Confirm::Update { version } => crate::ui::ConfirmData {
+                open: true,
+                title: t("settings.updateAskTitle").into(),
+                message: tf(
+                    "settings.updateAskMessage",
+                    &[version, &env!("CARGO_PKG_VERSION")],
+                )
+                .into(),
+                action: t("settings.updateAskAction").into(),
+                calm: true,
             },
         }
     }

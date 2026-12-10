@@ -1,4 +1,4 @@
-# Makes the Windows installer for PAM_Edit Video from what build-windows.ps1
+﻿# Makes the Windows installer for PAM_Edit Video from what build-windows.ps1
 # put in dist\, and a portable zip beside it, both in installer\.
 #
 #   .\build-windows.ps1        first, so dist\ holds the build to ship
@@ -48,5 +48,30 @@ Copy-Item $stage $portable -Recurse
 Compress-Archive -Path $portable -DestinationPath $zip -CompressionLevel Optimal
 Remove-Item $portable -Recurse -Force
 Remove-Item $stage -Recurse -Force
+
+# The release's manifest: what the app's updater reads to find, size and
+# check the package (pamedit-host updates.rs). The URLs point at the public
+# releases repository the app reads from.
+$setup = Get-Item "$out\PAM_Edit_Video-$version-windows-x86_64-setup.exe"
+$base = "https://github.com/PhucTDPAM/PAM_Edit_Video-releases/releases/download/v$version"
+$manifest = [ordered]@{
+    version  = $version
+    binaries = [ordered]@{
+        windows = [ordered]@{
+            x86_64 = [ordered]@{
+                setup = [ordered]@{
+                    file   = $setup.Name
+                    url    = "$base/$($setup.Name)"
+                    bytes  = $setup.Length
+                    sha256 = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLower()
+                }
+            }
+        }
+    }
+}
+$manifestDir = "$out\v$version"
+New-Item -ItemType Directory -Force $manifestDir | Out-Null
+# UTF-8 without a BOM: the updater's JSON reader takes no BOM.
+[System.IO.File]::WriteAllText("$manifestDir\manifest.json", ($manifest | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding $false))
 
 Get-ChildItem $out -File | Select-Object Name, @{ n = "MB"; e = { [math]::Round($_.Length / 1MB, 1) } }

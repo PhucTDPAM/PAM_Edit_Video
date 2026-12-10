@@ -15,6 +15,9 @@ export struct ConfirmData {
     message: string,
     /// The button that goes ahead, in the danger tone: "Delete".
     action: string,
+    /// PAM_Edit Video: nothing is thrown away (an update): the plain tone
+    /// and the info mark.
+    calm: bool,
 }
 
 // The confirmation sheet. Return goes ahead and Escape backs out, so a
@@ -28,7 +31,7 @@ export component ConfirmDialog inherits Modal {
 
     open: root.data.open;
     title: root.data.title;
-    glyph: Glyph.trash;
+    glyph: root.data.calm ? Glyph.info : Glyph.trash;
     surface-width: 400px;
 
     closed => { root.dismissed(); }
@@ -75,7 +78,7 @@ export component ConfirmDialog inherits Modal {
                 }
 
                 Button {
-                    danger: true;
+                    danger: !root.data.calm;
                     label: root.data.action;
                     clicked => { root.confirmed(); }
                 }
