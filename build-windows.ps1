@@ -13,6 +13,9 @@ param([string]$Profile = "release", [switch]$NoDeploy)
 $ErrorActionPreference = "Stop"
 
 $root = $PSScriptRoot
+# The Visual Studio C++ environment, where vswhere cannot find it.
+. "$root\scripts\windows-env.ps1"
+Import-VsEnvironment
 $deps = Join-Path (Split-Path $root -Parent) "pamedit-deps"
 
 $ffmpeg = (Get-ChildItem $deps -Directory -Filter "ffmpeg-*win64*" | Select-Object -First 1).FullName
